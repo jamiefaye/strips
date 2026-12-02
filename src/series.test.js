@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { cut, extent, fill, fromPairs, offset, rebase, shift, sorted, span, thin, toPairs, trim, trimAll, valueAt } from './series.js'
+import { cut, extent, fill, fromPairs, offset, paint, rebase, shift, sorted, span, thin, toPairs, trim, trimAll, valueAt } from './series.js'
 
 const near = (a, b, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} is not ${b}`)
 const flat = pts => pts.map(p => [Number(p.t.toFixed(6)), Number(p.v.toFixed(6))])
@@ -96,4 +96,13 @@ test('offset: a stretch raised, the outside as it was', () => {
   assert.deepEqual(flat(offset(pts, -1, 9, -2)), [[0, -2], [1, 8], [2, 18], [3, 28]], 'the whole strip')
   assert.deepEqual(flat(offset(pts, 0.5, 2.5, 5, 'linear')), [[0, 0], [0.5, 5], [0.5, 10], [1, 15], [2, 25], [2.5, 30], [2.5, 25], [3, 30]])
   assert.deepEqual(flat(offset(pts, 1, 2, 0)), flat(pts)); assert.equal(pts[1].v, 10, 'the source is untouched')
+})
+
+test('paint: a drawn curve takes the place of what was under it', () => {
+  const pts = fromPairs([0, 0, 1, 10, 1, 20, 1, 30])
+  const drawn = [{ t: 0.5, v: 4 }, { t: 1.2, v: 6 }, { t: 1.6, v: 8 }]
+  assert.deepEqual(flat(paint(pts, drawn)), [[0, 0], [0.5, 4], [1.2, 6], [1.6, 10], [2, 20], [3, 30]], 'step: the old value comes back where the drawing stops')
+  assert.deepEqual(flat(paint(pts, drawn, 'linear')), [[0, 0], [0.5, 4], [1.2, 6], [1.6, 8], [2, 20], [3, 30]])
+  assert.deepEqual(flat(paint(pts, [{ t: 2.5, v: 1 }, { t: 4, v: 2 }])), [[0, 0], [1, 10], [2, 20], [2.5, 1], [4, 2]], 'past the end: the series grows')
+  assert.deepEqual(flat(paint([], drawn)), flat(drawn)); assert.deepEqual(flat(paint(pts, [])), flat(pts))
 })

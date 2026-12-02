@@ -179,6 +179,25 @@ export function offset (pts, t0, t1, dv, glide = 'step') {
   return out
 }
 
+/**
+ * A drawn curve laid into a series: `drawn` (points in time order) takes the place of whatever
+ * was between its first and last time, and the rest is left as it was. Where the drawing stops
+ * short of the end of the data the old value comes back there (for step playback a point at the
+ * old value; for linear the drawn line simply joins the next old point).
+ */
+export function paint (pts, drawn, glide = 'step') {
+  if (!drawn.length) return pts.map(p => ({ t: p.t, v: p.v }))
+  const a = drawn[0].t; const b = drawn[drawn.length - 1].t
+  const out = []
+  for (const p of pts) if (p.t < a) out.push({ t: p.t, v: p.v })
+  for (const p of drawn) out.push({ t: p.t, v: p.v })
+  if (glide !== 'linear' && pts.length && b > a && b < pts[pts.length - 1].t && !pts.some(p => p.t === b)) {
+    out.pop(); out.push({ t: b, v: valueAt(pts, b, glide) })   // the drawing's last point is where it lets go
+  }
+  for (const p of pts) if (p.t > b) out.push({ t: p.t, v: p.v })
+  return out
+}
+
 /** Points put back in time order (after a drag has carried one past its neighbour). Same-time points keep their order. */
 export function sorted (pts) {
   return pts.map((p, i) => ({ p, i })).sort((a, b) => byTime(a.p, b.p) || a.i - b.i).map(x => ({ t: x.p.t, v: x.p.v }))

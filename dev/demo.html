@@ -16,6 +16,7 @@
     <div id="bar">
       <button id="fit">fit</button> <button id="in">+</button> <button id="out">-</button>
       <button id="play">play</button>
+      <button id="draw">brush</button>
       <button id="del">delete</button> <button id="delr">delete (other way)</button> <button id="crop">crop</button> <button id="undo">undo</button>
       <span id="note"></span>
     </div>
@@ -35,6 +36,7 @@
         onEdit: (e) => { undo.push(e.before); note.textContent = e.label; window.lastEdit = e },
         onSelection: (s) => { note.textContent = s ? `selected ${s.t0.toFixed(2)} .. ${s.t1.toFixed(2)} of ${s.ids ? s.ids.join(', ') : 'every strip'}` : '' },
       })
+      document.getElementById('draw').onclick = (e) => { tl.setTool(tl.tool === 'draw' ? 'select' : 'draw'); e.target.style.background = tl.tool === 'draw' ? '#6cf' : '' }
       document.getElementById('del').onclick = () => tl.deleteSelection()
       document.getElementById('delr').onclick = () => { const s = tl.getSelection(); if (s) tl.deleteSelection({ ripple: !!s.ids }) }
       document.getElementById('crop').onclick = () => tl.cropToSelection()
