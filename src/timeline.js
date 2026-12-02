@@ -1,0 +1,456 @@
+// A timeline of strips: several time series, one under the other, on one time axis. Plain DOM and
+// one canvas inside a container the host owns, so a framework (or none) can place it.
+//
+//   const tl = createTimeline(container, { ruler: secondsRuler() })
+//   tl.setTracks([{ id, label, points: [{ t, v }], glide: 'step' | 'linear', min, max, int, color }])
+//   tl.setPlayhead(t | null)                       // the host's clock; null hides it
+//   tl.zoom(f) / setZoom(pps) / zoomFit() / zoomTo(t0, t1) / scrollTo(t)     // as waverly's WindowedView
+//   tl.timeToX(t) / xToTime(x)
+//   tl.destroy()
+//
+// The view keeps a virtual scroll position (t0, in the axis's units) and a zoom (px per unit) and
+// draws only what is in the window. What the units are is the ruler's business: secondsRuler() for
+// free time, beatsRuler({ beatsPerBar }) when the host's time is beats. A ruler is
+// { ticks(t0, t1, pps) -> [{ t, label?, major? }], format(t) -> text }.
+//
+// The container may live in another window (a popup): the view uses that window's frames and pixel ratio.
+//
+// Looking: wheel scrolls, ctrl/cmd + wheel (or a pinch) zooms about the pointer, the pointer shows
+// the time and each strip's value there.
+//
+// Editing (unless `editable: false`). The view works out the new tracks, shows them, and tells the
+// host, which owns the data and its undo:  onEdit({ label, tracks, before })
+//   drag in a strip        select a range of that strip
+//   drag in the ruler      select a range of every strip
+//   drag a strip's bar     slide that strip in time against the others (the bar along its top)
+//   drag the take's ends   trim the start or the end of every strip (the lines at its two ends, in the ruler)
+//   Delete / Backspace     take the selection out: across every strip the rest closes up (time is
+//                          removed, the strips stay in step); in one strip the value holds across
+//                          the hole (the others must not slip). Shift does the other of the two.
+//   Escape                 no selection
+// The same from code, for a host's buttons: getSelection(), deleteSelection({ ripple }),
+// cropToSelection(), clearSelection(); onSelection(sel | null) says when it changes.
+// After any edit the strips are moved together so the earliest point is at time 0.
+
+import { cut, extent, rebase, shift, span, trimAll, valueAt } from './series.js'
+
+const RULER_H = 20
+const MAX_PPS = 20000
+const SLACK = 512   // the canvas is allocated in steps of this many CSS px
+const COLORS = ['#6cf', '#fc6', '#9e6', '#f8a', '#c9f', '#6ec', '#fa6', '#9af']
+const THEME = {
+  bg: '#1c1c1c', strip: '#242424', stripAlt: '#202020', band: 'rgba(255,255,255,0.05)', line: '#3a3a3a',
+  text: '#ddd', dim: '#888', ruler: '#2b2b2b', playhead: '#f33', hover: 'rgba(255,255,255,0.35)',
+  font: '11px ui-monospace, Menlo, monospace',
+}
+
+const NICE = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600]
+
+function clock (t, decimals) {
+  const neg = t < 0 ? '-' : ''; const a = Math.abs(t)
+  if (a >= 60) { const m = Math.floor(a / 60); const s = a - m * 60; return `${neg}${m}:${s.toFixed(decimals).padStart(decimals ? 3 + decimals : 2, '0')}` }
+  return neg + a.toFixed(decimals)
+}
+
+/** Time in seconds: ticks on round numbers at least `gap` px apart, four minor ticks between. */
+export function secondsRuler ({ gap = 80 } = {}) {
+  return {
+    ticks (t0, t1, pps) {
+      const step = NICE.find(s => s * pps >= gap) || NICE[NICE.length - 1]
+      const decimals = step < 0.01 ? 3 : step < 0.1 ? 2 : step < 1 ? 1 : 0
+      const out = []
+      for (let i = Math.floor(t0 / step); i * step <= t1; i++) {
+        out.push({ t: i * step, label: clock(i * step, decimals), major: true })
+        for (let k = 1; k < 5; k++) out.push({ t: (i + k / 5) * step })
+      }
+      return out
+    },
+    format: t => clock(t, 2) + ' s',
+  }
+}
+
+/** Time in beats: bars numbered from 1, beats between them, finer divisions as the zoom allows. */
+export function beatsRuler ({ beatsPerBar = 4, gap = 60 } = {}) {
+  return {
+    ticks (t0, t1, pps) {
+      let bars = 1
+      while (bars * beatsPerBar * pps < gap) bars *= 2
+      const barStep = bars * beatsPerBar
+      const minor = bars > 1 ? barStep / 2 : pps >= gap * 2 ? 0.25 : 1
+      const out = []
+      for (let i = Math.floor(t0 / minor); i * minor <= t1; i++) {
+        const t = i * minor
+        const major = Math.abs(t / barStep - Math.round(t / barStep)) < 1e-9
+        out.push(major ? { t, label: String(Math.round(t / beatsPerBar) + 1), major } : { t })
+      }
+      return out
+    },
+    format (t) { const bar = Math.floor(t / beatsPerBar); return `${bar + 1}.${(t - bar * beatsPerBar + 1).toFixed(2)}` },
+  }
+}
+
+const show = (v, int) => (v === undefined ? '' : int ? String(Math.round(v)) : Number(v.toPrecision(4)).toString())
+
+const BAR_H = 9      // the bar along the top of a strip's data: its handle
+const GRAB = 6       // px either side of a take's end that takes hold of it
+
+export function createTimeline (container, { ruler = secondsRuler(), stripHeight = 56, gutter = 120, theme = {}, onViewChange = null, editable = true, onEdit = null, onSelection = null } = {}) {
+  const C = { ...THEME, ...theme }
+  let tracks = []
+  let dur = { t0: 0, t1: 1 }
+  let pps = 100; let t0 = 0
+  let playhead = null; let hover = null
+  let raf = 0; let dead = false; let fitted = false
+  let alloc = { w: 0, h: 0, dpr: 0 }; let lastW = 0   // the canvas as allocated (CSS px), and the width last drawn for
+  let sel = null       // { t0, t1, ids: null (every strip) | [id] }
+  let drag = null      // the gesture under way: { kind: 'select' | 'slide' | 'trimL' | 'trimR', ... }
+
+  // the container's own window: it may be a popup of the page that runs this code
+  const doc = container.ownerDocument
+  const win = doc.defaultView || window
+  const prevPosition = container.style.position; const prevOverflow = container.style.overflow
+  if (!container.style.position) container.style.position = 'relative'
+  container.style.overflow = 'hidden'   // the canvas is wider than what is shown
+  const canvas = doc.createElement('canvas')
+  Object.assign(canvas.style, { display: 'block', touchAction: 'none', userSelect: 'none' })
+  container.appendChild(canvas)
+
+  const width = () => container.clientWidth || 600
+  const height = () => RULER_H + Math.max(1, tracks.length) * stripHeight
+  const area = () => Math.max(50, width() - gutter)          // px of the time axis
+  const timeToX = t => gutter + (t - t0) * pps
+  const xToTime = x => t0 + (x - gutter) / pps
+  const length = () => Math.max(1e-6, dur.t1 - Math.min(0, dur.t0))
+  const fitPps = () => Math.min(MAX_PPS, (area() - 24) / length())
+
+  function invalidate () {
+    if (raf || dead) return
+    raf = win.requestAnimationFrame(() => { raf = 0; render() })
+  }
+  function clampScroll () {
+    const lo = Math.min(0, dur.t0) - 12 / pps
+    const hi = Math.max(lo, dur.t1 + 12 / pps - area() / pps)
+    t0 = Math.max(lo, Math.min(hi, t0))
+  }
+  function setZoom (next, anchorX = gutter + area() / 2) {
+    const at = xToTime(anchorX)
+    pps = Math.max(fitPps(), Math.min(MAX_PPS, next))
+    t0 = at - (anchorX - gutter) / pps
+    clampScroll(); invalidate()
+    return pps
+  }
+  function zoomFit () {
+    pps = fitPps(); t0 = Math.min(0, dur.t0) - 12 / pps
+    fitted = true; invalidate()
+  }
+
+  // value -> y inside a strip: the track's own range when it gives one, else what the points span
+  function rangeOf (tr) {
+    const e = extent(tr.points)
+    let lo = tr.min !== undefined ? Math.min(tr.min, e.count ? e.min : tr.min) : e.min
+    let hi = tr.max !== undefined ? Math.max(tr.max, e.count ? e.max : tr.max) : e.max
+    if (!(hi > lo)) { const pad = Math.abs(lo) * 0.1 || 0.5; lo -= pad; hi += pad }
+    return { lo, hi }
+  }
+
+  function drawStrip (ctx, tr, i, w) {
+    const top = RULER_H + i * stripHeight; const h = stripHeight
+    const color = tr.color || COLORS[i % COLORS.length]
+    ctx.fillStyle = i % 2 ? C.stripAlt : C.strip
+    ctx.fillRect(0, top, w, h)
+    const { lo, hi } = rangeOf(tr)
+    const pad = 7
+    const y = v => top + h - pad - (v - lo) / (hi - lo) * (h - 2 * pad)
+    const sliding = drag && drag.kind === 'slide' && drag.id === tr.id
+    const pts = sliding && drag.dt ? shift(tr.points, drag.dt) : tr.points
+    ctx.save()
+    ctx.beginPath(); ctx.rect(gutter, top, w - gutter, h); ctx.clip()
+    if (pts.length) {
+      // where the track has data: the strip as an object on the timeline, with a bar to take it by
+      const xa = timeToX(pts[0].t); const xb = timeToX(pts[pts.length - 1].t)
+      ctx.fillStyle = C.band
+      ctx.fillRect(xa, top + 2, Math.max(1, xb - xa), h - 4)
+      if (editable) { ctx.globalAlpha = sliding ? 0.75 : 0.32; ctx.fillStyle = color; ctx.fillRect(xa, top + 2, Math.max(8, xb - xa), BAR_H); ctx.globalAlpha = 1 }
+      const tA = xToTime(gutter); const tB = xToTime(w)
+      let a = 0; while (a + 1 < pts.length && pts[a + 1].t < tA) a++
+      let b = pts.length - 1; while (b > 0 && pts[b - 1].t > tB) b--
+      const linear = tr.glide === 'linear'
+      ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.lineJoin = 'round'
+      ctx.beginPath()
+      ctx.moveTo(timeToX(pts[a].t), y(pts[a].v))
+      for (let k = a + 1; k <= b; k++) {
+        const x = timeToX(pts[k].t)
+        if (!linear) ctx.lineTo(x, y(pts[k - 1].v))
+        ctx.lineTo(x, y(pts[k].v))
+      }
+      ctx.stroke()
+      // the points themselves once there is room to tell them apart
+      const shown = b - a + 1
+      if (shown <= 2 || (timeToX(pts[b].t) - timeToX(pts[a].t)) / shown > 7) {
+        ctx.fillStyle = color
+        for (let k = a; k <= b; k++) { ctx.beginPath(); ctx.arc(timeToX(pts[k].t), y(pts[k].v), 2.5, 0, 6.2832); ctx.fill() }
+      }
+    }
+    ctx.restore()
+    // the gutter: name, range, and the value under the playhead (or the pointer)
+    ctx.fillStyle = C.bg; ctx.fillRect(0, top, gutter - 1, h)
+    ctx.fillStyle = color; ctx.fillRect(0, top + 3, 3, h - 6)
+    ctx.font = C.font; ctx.textBaseline = 'top'; ctx.textAlign = 'left'
+    ctx.fillStyle = C.text
+    ctx.fillText(clip(ctx, tr.label ?? tr.id ?? '', gutter - 14), 8, top + 5)
+    ctx.fillStyle = C.dim
+    ctx.fillText(clip(ctx, `${show(lo, tr.int)} .. ${show(hi, tr.int)}`, gutter - 14), 8, top + 19)
+    const at = playhead ?? (hover ? hover.t : null)
+    if (at !== null && pts.length) {
+      const v = valueAt(pts, at, tr.glide)
+      ctx.fillStyle = color
+      ctx.fillText(clip(ctx, show(v, tr.int), gutter - 14), 8, top + 33)
+      const x = timeToX(at)
+      if (x >= gutter && x <= w) { ctx.beginPath(); ctx.arc(x, y(v), 3.5, 0, 6.2832); ctx.fill() }
+    }
+    ctx.fillStyle = C.line; ctx.fillRect(0, top + h - 1, w, 1)
+  }
+
+  function clip (ctx, text, max) {
+    let s = String(text)
+    if (ctx.measureText(s).width <= max) return s
+    while (s.length > 1 && ctx.measureText(s + '…').width > max) s = s.slice(0, -1)
+    return s + '…'
+  }
+
+  function render () {
+    if (dead) return
+    const w = width(); const h = height()
+    const dpr = win.devicePixelRatio || 1
+    // The canvas is kept wider than the container (which clips it) and made again only when the
+    // container outgrows it (a wider screen), the strips change in number or the pixel ratio changes. Making a canvas
+    // again empties it, and on some screens that empty frame shows: a drag of the window's edge
+    // flashed at every step when the canvas followed the width exactly.
+    // As wide as the screen it is on from the start, so no drag of a window's edge ever makes it again.
+    const screenW = (win.screen && win.screen.width) || 0
+    if (alloc.w < w || alloc.h !== h || alloc.dpr !== dpr) {
+      alloc = { w: Math.max(Math.ceil(w / SLACK) * SLACK, screenW), h, dpr }
+      canvas.width = Math.round(alloc.w * dpr); canvas.height = Math.round(h * dpr)
+      canvas.style.width = alloc.w + 'px'; canvas.style.height = h + 'px'
+    }
+    if (w !== lastW) {
+      lastW = w
+      if (fitted) { pps = fitPps(); t0 = Math.min(0, dur.t0) - 12 / pps } else { pps = Math.max(pps, fitPps()); clampScroll() }
+    }
+    const ctx = canvas.getContext('2d')
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.fillStyle = C.bg; ctx.fillRect(0, 0, w, h)
+    tracks.forEach((tr, i) => drawStrip(ctx, tr, i, w))
+    if (!tracks.length) { ctx.fillStyle = C.dim; ctx.font = C.font; ctx.textBaseline = 'middle'; ctx.textAlign = 'left'; ctx.fillText('nothing recorded here', gutter + 10, RULER_H + stripHeight / 2) }
+
+    // ruler
+    ctx.fillStyle = C.ruler; ctx.fillRect(0, 0, w, RULER_H)
+    ctx.save(); ctx.beginPath(); ctx.rect(gutter, 0, w - gutter, h); ctx.clip()
+    ctx.font = C.font; ctx.textBaseline = 'top'; ctx.textAlign = 'left'
+    for (const tick of ruler.ticks(xToTime(gutter), xToTime(w), pps)) {
+      const x = Math.round(timeToX(tick.t))
+      ctx.fillStyle = C.dim
+      ctx.fillRect(x, 0, 1, tick.major ? 7 : 3)
+      if (tick.major) { ctx.fillStyle = 'rgba(255,255,255,0.04)'; ctx.fillRect(x, RULER_H, 1, h - RULER_H) }
+      if (tick.label) { ctx.fillStyle = C.dim; ctx.fillText(tick.label, x + 3, 6) }
+    }
+    // the take's own ends
+    ctx.fillStyle = 'rgba(255,255,255,0.18)'
+    for (const t of [dur.t0, dur.t1]) ctx.fillRect(Math.round(timeToX(t)), RULER_H, 1, h - RULER_H)
+    // the selection, on the strips it covers
+    const shown = drag && drag.kind === 'select' && drag.moved ? { t0: Math.min(drag.a, drag.b), t1: Math.max(drag.a, drag.b), ids: drag.ids } : sel
+    if (shown) {
+      const xa = timeToX(shown.t0); const xb = timeToX(shown.t1)
+      tracks.forEach((tr, i) => {
+        if (shown.ids && !shown.ids.includes(tr.id)) return
+        ctx.fillStyle = 'rgba(100,170,255,0.22)'; ctx.fillRect(xa, RULER_H + i * stripHeight, xb - xa, stripHeight - 1)
+      })
+      ctx.fillStyle = 'rgba(100,170,255,0.5)'; ctx.fillRect(xa, 0, xb - xa, shown.ids ? 3 : RULER_H)
+    }
+    // a take's end being pulled in: what will go is dimmed
+    if (drag && (drag.kind === 'trimL' || drag.kind === 'trimR')) {
+      ctx.fillStyle = 'rgba(0,0,0,0.6)'
+      if (drag.kind === 'trimL') ctx.fillRect(timeToX(dur.t0), RULER_H, timeToX(drag.t) - timeToX(dur.t0), h - RULER_H)
+      else ctx.fillRect(timeToX(drag.t), RULER_H, timeToX(dur.t1) - timeToX(drag.t), h - RULER_H)
+      ctx.fillStyle = '#fc6'; ctx.fillRect(Math.round(timeToX(drag.t)) - 1, 0, 2, h)
+    }
+    if (editable) { ctx.fillStyle = 'rgba(255,255,255,0.55)'; for (const t of [dur.t0, dur.t1]) ctx.fillRect(Math.round(timeToX(t)) - 1, 0, 3, RULER_H) }
+    if (hover && !drag && playhead === null) { ctx.fillStyle = C.hover; ctx.fillRect(Math.round(timeToX(hover.t)), 0, 1, h) }
+    if (playhead !== null) { ctx.fillStyle = C.playhead; ctx.fillRect(Math.round(timeToX(playhead)) - 0.5, 0, 2, h) }
+    ctx.restore()
+    // the time under the playhead or the pointer, in the corner over the gutter
+    const at = playhead ?? (hover ? hover.t : null)
+    ctx.font = C.font; ctx.textBaseline = 'top'; ctx.textAlign = 'left'
+    ctx.fillStyle = playhead !== null ? C.playhead : C.text
+    ctx.fillText(at === null ? ruler.format(dur.t1 - dur.t0) : ruler.format(at), 8, 5)
+    if (onViewChange) onViewChange({ pps, t0, playhead, width: w, height: h, dpr, canvasWidth: canvas.width, window: win })
+  }
+
+  // ---- pointer and wheel ----
+  const xOf = e => e.clientX - canvas.getBoundingClientRect().left
+  const onWheel = (e) => {
+    e.preventDefault()
+    fitted = false
+    if (e.ctrlKey || e.metaKey) setZoom(pps * Math.exp(-e.deltaY * 0.01), Math.max(gutter, xOf(e)))
+    else {
+      const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY
+      t0 += delta / pps; clampScroll(); invalidate()
+    }
+  }
+  const yOf = e => e.clientY - canvas.getBoundingClientRect().top
+  // what is under a point: a take's end, a strip's bar, a strip, the ruler, or nothing (the gutter)
+  function hit (x, y) {
+    if (x < gutter) return null
+    if (y < RULER_H) {
+      if (Math.abs(x - timeToX(dur.t0)) <= GRAB) return { kind: 'trimL' }
+      if (Math.abs(x - timeToX(dur.t1)) <= GRAB) return { kind: 'trimR' }
+      return { kind: 'ruler' }
+    }
+    const i = Math.floor((y - RULER_H) / stripHeight)
+    const tr = tracks[i]
+    if (!tr) return null
+    const top = RULER_H + i * stripHeight; const pts = tr.points
+    if (pts.length && y >= top + 2 && y <= top + 2 + BAR_H + 2) {
+      const xa = timeToX(pts[0].t); const xb = Math.max(xa + 8, timeToX(pts[pts.length - 1].t))
+      if (x >= xa && x <= xb) return { kind: 'slide', id: tr.id }
+    }
+    return { kind: 'strip', id: tr.id }
+  }
+  const CURSOR = { trimL: 'ew-resize', trimR: 'ew-resize', slide: 'grab', ruler: 'crosshair', strip: 'crosshair' }
+  const inTake = t => Math.max(Math.min(0, dur.t0), Math.min(dur.t1, t))
+  const stamp = t => ruler.format(t)
+  function setSel (next) { sel = next; if (onSelection) onSelection(sel ? { ...sel } : null); invalidate() }
+  // an edit: shown at once, then the host is told (it owns the data and the undo)
+  function commit (label, next) {
+    const before = tracks
+    const moved = rebase(next).tracks
+    sel = null; if (onSelection) onSelection(null)
+    api.setTracks(moved, { fit: false })
+    if (onEdit) onEdit({ label, tracks: moved.map(tr => ({ ...tr })), before })
+  }
+  const onDown = (e) => {
+    if (!editable || e.button !== 0) return
+    const x = xOf(e); const h = hit(x, yOf(e))
+    if (!h) return
+    try { canvas.setPointerCapture(e.pointerId) } catch (err) { /* */ }
+    canvas.focus({ preventScroll: true })
+    if (h.kind === 'trimL' || h.kind === 'trimR') drag = { kind: h.kind, t: h.kind === 'trimL' ? dur.t0 : dur.t1 }
+    else if (h.kind === 'slide') { drag = { kind: 'slide', id: h.id, x0: x, dt: 0 }; canvas.style.cursor = 'grabbing' }
+    else drag = { kind: 'select', ids: h.kind === 'strip' ? [h.id] : null, x0: x, a: inTake(xToTime(x)), b: inTake(xToTime(x)), moved: false }
+    e.preventDefault(); invalidate()
+  }
+  const onMove = (e) => {
+    const x = xOf(e)
+    if (drag) {
+      if (drag.kind === 'select') { drag.b = inTake(xToTime(x)); if (Math.abs(x - drag.x0) > 3) drag.moved = true }
+      else if (drag.kind === 'slide') drag.dt = (x - drag.x0) / pps
+      else if (drag.kind === 'trimL') drag.t = Math.max(dur.t0, Math.min(dur.t1 - 4 / pps, xToTime(x)))
+      else drag.t = Math.min(dur.t1, Math.max(dur.t0 + 4 / pps, xToTime(x)))
+      hover = { t: drag.kind === 'select' ? drag.b : (drag.t ?? xToTime(x)) }
+      invalidate(); return
+    }
+    hover = x >= gutter ? { t: xToTime(x) } : null
+    if (editable) { const h = hit(x, yOf(e)); canvas.style.cursor = h ? CURSOR[h.kind] : '' }
+    invalidate()
+  }
+  const onUp = (e) => {
+    if (!drag) return
+    const d = drag; drag = null
+    try { canvas.releasePointerCapture(e.pointerId) } catch (err) { /* */ }
+    canvas.style.cursor = ''
+    if (d.kind === 'select') setSel(d.moved && d.a !== d.b ? { t0: Math.min(d.a, d.b), t1: Math.max(d.a, d.b), ids: d.ids } : null)
+    else if (d.kind === 'slide') {
+      const tr = tracks.find(k => k.id === d.id)
+      if (tr && Math.abs(d.dt) * pps >= 1) commit(`slide ${tr.label ?? tr.id} ${d.dt > 0 ? 'later' : 'earlier'} by ${stamp(Math.abs(d.dt))}`, tracks.map(k => (k.id === d.id ? { ...k, points: shift(k.points, d.dt) } : k)))
+    } else if (d.kind === 'trimL' && d.t > dur.t0) commit(`trim ${stamp(d.t - dur.t0)} off the start`, trimAll(tracks, d.t, dur.t1))
+    else if (d.kind === 'trimR' && d.t < dur.t1) commit(`trim ${stamp(dur.t1 - d.t)} off the end`, trimAll(tracks, dur.t0, d.t))
+    invalidate()
+  }
+  const onLeave = () => { if (!drag) { hover = null; invalidate() } }
+  const onKey = (e) => {
+    if (!editable) return
+    if ((e.key === 'Delete' || e.key === 'Backspace') && sel) { e.preventDefault(); e.stopPropagation(); api.deleteSelection({ ripple: e.shiftKey ? !!sel.ids : !sel.ids }) }
+    else if (e.key === 'Escape' && sel) { e.preventDefault(); e.stopPropagation(); setSel(null) }
+  }
+  canvas.tabIndex = 0; canvas.style.outline = 'none'
+  canvas.addEventListener('wheel', onWheel, { passive: false })
+  canvas.addEventListener('pointerdown', onDown)
+  canvas.addEventListener('pointermove', onMove)
+  canvas.addEventListener('pointerup', onUp)
+  canvas.addEventListener('pointercancel', onUp)
+  canvas.addEventListener('pointerleave', onLeave)
+  canvas.addEventListener('keydown', onKey)
+  // A resize is drawn at once, inside the observer's callback (which runs before that frame is
+  // painted), not a frame later: a frame late shows the old picture stretched to the new width at
+  // every step of a drag. The window's own resize event is a second way in, for a window whose
+  // observer is slow to report.
+  const onResize = () => { if (raf) { try { win.cancelAnimationFrame(raf) } catch (e) { /* */ } raf = 0 } render() }
+  const ro = win.ResizeObserver ? new win.ResizeObserver(onResize) : null
+  if (ro) ro.observe(container)
+  win.addEventListener('resize', onResize)
+  // moved to a screen with another pixel ratio: nothing resized, but the canvas has to be made again
+  let dprQuery = null
+  const onDpr = () => { watchDpr(); render() }
+  function watchDpr () {
+    if (dprQuery) dprQuery.removeEventListener('change', onDpr)
+    dprQuery = win.matchMedia ? win.matchMedia(`(resolution: ${win.devicePixelRatio || 1}dppx)`) : null
+    if (dprQuery) dprQuery.addEventListener('change', onDpr, { once: true })
+  }
+  watchDpr()
+
+  const api = {
+    canvas,
+    /** The window the view is in: run a playhead on its frames (`tl.window.requestAnimationFrame`), not the opener's. */
+    window: win,
+    /** The strips, top to bottom. `fit: false` keeps the zoom and scroll where they are (an edit, not another take). */
+    setTracks (list, { fit = true } = {}) {
+      tracks = (list || []).map(tr => ({ ...tr, points: tr.points || [] }))
+      const s = span(tracks)
+      dur = s.t1 > s.t0 ? s : { t0: s.t0, t1: s.t0 + 1 }
+      if (sel && sel.ids) { const ids = sel.ids.filter(id => tracks.some(tr => tr.id === id)); if (!ids.length) { sel = null; if (onSelection) onSelection(null) } else sel = { ...sel, ids } }
+      if (fit || fitted) zoomFit(); else { clampScroll(); invalidate() }
+    },
+    /** The selection: { t0, t1, ids: null (every strip) | [id] } or null. */
+    getSelection: () => (sel ? { ...sel } : null),
+    clearSelection: () => setSel(null),
+    /**
+     * Take the selection out. ripple: the rest closes up (the default across every strip);
+     * not: the value holds across the hole (the default in one strip, so it stays in step with the others).
+     */
+    deleteSelection ({ ripple } = {}) {
+      if (!sel || !editable) return false
+      const all = !sel.ids; const rip = ripple === undefined ? all : !!ripple
+      const { t0: a, t1: b } = sel
+      const next = tracks.map(tr => (all || sel.ids.includes(tr.id) ? { ...tr, points: cut(tr.points, a, b, { ripple: rip, glide: tr.glide }) } : tr))
+      const what = all ? 'every strip' : sel.ids.map(id => { const tr = tracks.find(k => k.id === id); return tr ? tr.label ?? tr.id : id }).join(', ')
+      commit(`${rip ? 'cut out' : 'flatten'} ${stamp(a)} to ${stamp(b)} of ${what}`, next)
+      return true
+    },
+    /** Keep only the selected stretch of time, in every strip. */
+    cropToSelection () {
+      if (!sel || !editable) return false
+      commit(`crop to ${stamp(sel.t0)} .. ${stamp(sel.t1)}`, trimAll(tracks, sel.t0, sel.t1))
+      return true
+    },
+    setRuler (r) { ruler = r; invalidate() },
+    setPlayhead (t) { const next = typeof t === 'number' && isFinite(t) ? t : null; if (next !== playhead) { playhead = next; invalidate() } },
+    setZoom,
+    zoom: (f, anchorX) => { fitted = false; return setZoom(pps * f, anchorX) },
+    zoomFit,
+    zoomTo (a, b) { if (!(b > a)) return; fitted = false; pps = Math.max(fitPps(), Math.min(MAX_PPS, area() / (b - a) * 0.95)); t0 = a - (area() / pps - (b - a)) / 2; clampScroll(); invalidate() },
+    scrollTo (t) { fitted = false; t0 = t; clampScroll(); invalidate() },
+    timeToX, xToTime,
+    get view () { return { pps, t0, playhead, t1: dur.t1 } },
+    render,
+    destroy () {
+      dead = true
+      try { if (raf) win.cancelAnimationFrame(raf) } catch (e) { /* its window has gone */ }
+      if (ro) ro.disconnect()
+      try { win.removeEventListener('resize', onResize); if (dprQuery) dprQuery.removeEventListener('change', onDpr) } catch (e) { /* its window has gone */ }
+      for (const [ev, fn] of [['wheel', onWheel], ['pointerdown', onDown], ['pointermove', onMove], ['pointerup', onUp], ['pointercancel', onUp], ['pointerleave', onLeave], ['keydown', onKey]]) canvas.removeEventListener(ev, fn)
+      canvas.remove()
+      container.style.position = prevPosition; container.style.overflow = prevOverflow
+    },
+  }
+  return api
+}

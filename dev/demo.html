@@ -1,0 +1,56 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>strips: timeline</title>
+    <style>
+      body { margin: 0; background: #111; color: #ddd; font: 13px system-ui, sans-serif; }
+      #bar { padding: 6px 10px; }
+      #bar button { font: inherit; background: #333; color: #ddd; border: 1px solid #666; padding: 1px 8px; }
+      #tl { margin: 0 10px; border: 1px solid #444; }
+    </style>
+  </head>
+  <body>
+    <!-- Scratch page for the timeline: three made-up strips, a playhead that runs when asked.
+         ?ruler=beats shows the beat ruler. Serve the strips folder with any static server. -->
+    <div id="bar">
+      <button id="fit">fit</button> <button id="in">+</button> <button id="out">-</button>
+      <button id="play">play</button>
+      <button id="del">delete</button> <button id="delr">delete (other way)</button> <button id="crop">crop</button> <button id="undo">undo</button>
+      <span id="note"></span>
+    </div>
+    <div id="tl"></div>
+    <script type="module">
+      import { beatsRuler, createTimeline, fromPairs, secondsRuler } from '../src/index.js'
+      const q = new URLSearchParams(location.search)
+      const wob = []; for (let i = 0; i < 240; i++) wob.push(i ? 0.033 : 0.4, 10 + 6 * Math.sin(i / 14) + (i % 9 === 0 ? 1.5 : 0))
+      const tracks = [
+        { id: 'osc1', label: 'osc frequency', points: fromPairs(wob), min: 0, max: 20 },
+        { id: 'kaleid1', label: 'kaleid nSides', points: fromPairs([1.2, 3, 0.9, 4, 0.7, 5, 1.1, 6, 0.4, 5, 2.2, 8]), int: true, min: 1, max: 12 },
+        { id: 'rot', label: 'rotate angle (linear)', points: fromPairs([0, 0, 2, 1.5, 1, 0.2, 3, 3.1, 2.2, 1]), glide: 'linear' },
+      ]
+      const note = document.getElementById('note'); const undo = []
+      const tl = createTimeline(document.getElementById('tl'), {
+        ruler: q.get('ruler') === 'beats' ? beatsRuler() : secondsRuler(),
+        onEdit: (e) => { undo.push(e.before); note.textContent = e.label; window.lastEdit = e },
+        onSelection: (s) => { note.textContent = s ? `selected ${s.t0.toFixed(2)} .. ${s.t1.toFixed(2)} of ${s.ids ? s.ids.join(', ') : 'every strip'}` : '' },
+      })
+      document.getElementById('del').onclick = () => tl.deleteSelection()
+      document.getElementById('delr').onclick = () => { const s = tl.getSelection(); if (s) tl.deleteSelection({ ripple: !!s.ids }) }
+      document.getElementById('crop').onclick = () => tl.cropToSelection()
+      document.getElementById('undo').onclick = () => { const b = undo.pop(); if (b) { tl.setTracks(b, { fit: false }); note.textContent = 'undone' } }
+      tl.setTracks(tracks)
+      window.tl = tl
+      document.getElementById('fit').onclick = () => tl.zoomFit()
+      document.getElementById('in').onclick = () => tl.zoom(1.5)
+      document.getElementById('out').onclick = () => tl.zoom(1 / 1.5)
+      let started = null
+      document.getElementById('play').onclick = () => { started = performance.now(); requestAnimationFrame(run) }
+      function run (now) {
+        const t = (now - started) / 1000
+        if (t > tl.view.t1) { tl.setPlayhead(null); return }
+        tl.setPlayhead(t); requestAnimationFrame(run)
+      }
+    </script>
+  </body>
+</html>
