@@ -4,7 +4,17 @@
   "description": "Time series strips on a shared timeline: a model with edit operations and a canvas view. Framework-free, no dependencies.",
   "type": "module",
   "main": "src/index.js",
-  "exports": { ".": "./src/index.js", "./series.js": "./src/series.js", "./timeline.js": "./src/timeline.js" },
-  "scripts": { "test": "node --test src/*.test.js" },
-  "private": true
+  "exports": {
+    ".": "./src/index.js",
+    "./series.js": "./src/series.js",
+    "./timeline.js": "./src/timeline.js"
+  },
+  "scripts": {
+    "test": "node --test src/*.test.js"
+  },
+  "license": "AGPL-3.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jamiefaye/strips.git"
+  }
 }
