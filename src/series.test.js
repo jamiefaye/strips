@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { cut, extent, fill, fromPairs, rebase, shift, sorted, span, thin, toPairs, trim, trimAll, valueAt } from './series.js'
+import { cut, extent, fill, fromPairs, offset, rebase, shift, sorted, span, thin, toPairs, trim, trimAll, valueAt } from './series.js'
 
 const near = (a, b, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} is not ${b}`)
 const flat = pts => pts.map(p => [Number(p.t.toFixed(6)), Number(p.v.toFixed(6))])
@@ -87,4 +87,13 @@ test('tracks: the span of a set, rebased to 0, trimmed together; sorted puts a d
   assert.deepEqual(flat(t[0].points), [[2, 1], [3, 2]])
   assert.deepEqual(flat(t[1].points), [[2, 5.25], [3, 5.5]])
   assert.deepEqual(flat(sorted([{ t: 2, v: 1 }, { t: 1, v: 2 }, { t: 1, v: 3 }])), [[1, 2], [1, 3], [2, 1]])
+})
+
+test('offset: a stretch raised, the outside as it was', () => {
+  const pts = fromPairs([0, 0, 1, 10, 1, 20, 1, 30])
+  assert.deepEqual(flat(offset(pts, 0.5, 2.5, 5)), [[0, 0], [0.5, 5], [1, 15], [2, 25], [2.5, 20], [3, 30]])
+  assert.deepEqual(flat(offset(pts, 1, 2, 5)), [[0, 0], [1, 15], [2, 20], [3, 30]], 'edges on points: the first is in, the last is out')
+  assert.deepEqual(flat(offset(pts, -1, 9, -2)), [[0, -2], [1, 8], [2, 18], [3, 28]], 'the whole strip')
+  assert.deepEqual(flat(offset(pts, 0.5, 2.5, 5, 'linear')), [[0, 0], [0.5, 5], [0.5, 10], [1, 15], [2, 25], [2.5, 30], [2.5, 25], [3, 30]])
+  assert.deepEqual(flat(offset(pts, 1, 2, 0)), flat(pts)); assert.equal(pts[1].v, 10, 'the source is untouched')
 })

@@ -24,6 +24,8 @@
 //   drag in the ruler      select a range of every strip
 //   drag a strip's bar     slide that strip in time against the others (the bar along its top)
 //   drag the take's ends   trim the start or the end of every strip (the lines at its two ends, in the ruler)
+//   drag a point           move it: up and down is its value, sideways its time (no further than its neighbours)
+//   drag inside a selection, up or down: raise or lower that stretch (each strip by the same share of its height)
 //   Delete / Backspace     take the selection out: across every strip the rest closes up (time is
 //                          removed, the strips stay in step); in one strip the value holds across
 //                          the hole (the others must not slip). Shift does the other of the two.
@@ -32,7 +34,7 @@
 // cropToSelection(), clearSelection(); onSelection(sel | null) says when it changes.
 // After any edit the strips are moved together so the earliest point is at time 0.
 
-import { cut, extent, rebase, shift, span, trimAll, valueAt } from './series.js'
+import { cut, extent, offset, rebase, shift, span, trimAll, valueAt } from './series.js'
 
 const RULER_H = 20
 const MAX_PPS = 20000
@@ -93,6 +95,7 @@ const show = (v, int) => (v === undefined ? '' : int ? String(Math.round(v)) : N
 
 const BAR_H = 9      // the bar along the top of a strip's data: its handle
 const GRAB = 6       // px either side of a take's end that takes hold of it
+const NEAR = 6       // px from a point that takes hold of it
 
 export function createTimeline (container, { ruler = secondsRuler(), stripHeight = 56, gutter = 120, theme = {}, onViewChange = null, editable = true, onEdit = null, onSelection = null } = {}) {
   const C = { ...THEME, ...theme }
@@ -153,16 +156,32 @@ export function createTimeline (container, { ruler = secondsRuler(), stripHeight
     return { lo, hi }
   }
 
-  function drawStrip (ctx, tr, i, w) {
+  // A strip's value scale: where a value sits in it and back. While a drag is changing values the
+  // range it began with is kept, so the picture does not rescale under the hand.
+  const PAD_B = 7
+  function scaleOf (tr, i) {
     const top = RULER_H + i * stripHeight; const h = stripHeight
+    const padT = editable ? BAR_H + 7 : PAD_B   // points stay clear of the bar
+    const { lo, hi } = (drag && drag.ranges && drag.ranges[tr.id]) || rangeOf(tr)
+    const span = h - padT - PAD_B
+    return { top, h, lo, hi, span, y: v => top + h - PAD_B - (v - lo) / (hi - lo) * span, val: y => lo + (top + h - PAD_B - y) / span * (hi - lo) }
+  }
+  // the points as the gesture under way would leave them
+  function previewOf (tr) {
+    if (!drag) return tr.points
+    if (drag.kind === 'slide' && drag.id === tr.id && drag.dt) return shift(tr.points, drag.dt)
+    if (drag.kind === 'point' && drag.id === tr.id && drag.moved) return tr.points.map((p, k) => (k === drag.index ? { t: drag.t, v: drag.v } : p))
+    if (drag.kind === 'offset' && drag.dv[tr.id]) return offset(tr.points, drag.t0, drag.t1, drag.dv[tr.id], tr.glide)
+    return tr.points
+  }
+
+  function drawStrip (ctx, tr, i, w) {
+    const { top, h, lo, hi, y } = scaleOf(tr, i)
     const color = tr.color || COLORS[i % COLORS.length]
     ctx.fillStyle = i % 2 ? C.stripAlt : C.strip
     ctx.fillRect(0, top, w, h)
-    const { lo, hi } = rangeOf(tr)
-    const pad = 7
-    const y = v => top + h - pad - (v - lo) / (hi - lo) * (h - 2 * pad)
     const sliding = drag && drag.kind === 'slide' && drag.id === tr.id
-    const pts = sliding && drag.dt ? shift(tr.points, drag.dt) : tr.points
+    const pts = previewOf(tr)
     ctx.save()
     ctx.beginPath(); ctx.rect(gutter, top, w - gutter, h); ctx.clip()
     if (pts.length) {
@@ -314,17 +333,30 @@ export function createTimeline (container, { ruler = secondsRuler(), stripHeight
       const xa = timeToX(pts[0].t); const xb = Math.max(xa + 8, timeToX(pts[pts.length - 1].t))
       if (x >= xa && x <= xb) return { kind: 'slide', id: tr.id }
     }
+    // a point, when one is close enough to be meant
+    const sc = scaleOf(tr, i)
+    let best = -1; let bestD = NEAR * NEAR
+    for (let k = 0; k < pts.length; k++) {
+      const dx = timeToX(pts[k].t) - x
+      if (dx < -NEAR) continue
+      if (dx > NEAR) break
+      const dy = sc.y(pts[k].v) - y; const d = dx * dx + dy * dy
+      if (d <= bestD) { best = k; bestD = d }
+    }
+    if (best >= 0) return { kind: 'point', id: tr.id, index: best, i }
+    if (sel && (!sel.ids || sel.ids.includes(tr.id)) && x >= timeToX(sel.t0) && x <= timeToX(sel.t1)) return { kind: 'offset', id: tr.id }
     return { kind: 'strip', id: tr.id }
   }
-  const CURSOR = { trimL: 'ew-resize', trimR: 'ew-resize', slide: 'grab', ruler: 'crosshair', strip: 'crosshair' }
+  const CURSOR = { trimL: 'ew-resize', trimR: 'ew-resize', slide: 'grab', ruler: 'crosshair', strip: 'crosshair', point: 'move', offset: 'ns-resize' }
+  const whole = (tr, v) => (tr.int ? Math.round(v) : v)
   const inTake = t => Math.max(Math.min(0, dur.t0), Math.min(dur.t1, t))
   const stamp = t => ruler.format(t)
   function setSel (next) { sel = next; if (onSelection) onSelection(sel ? { ...sel } : null); invalidate() }
   // an edit: shown at once, then the host is told (it owns the data and the undo)
-  function commit (label, next) {
+  function commit (label, next, { keepSel = false } = {}) {
     const before = tracks
-    const moved = rebase(next).tracks
-    sel = null; if (onSelection) onSelection(null)
+    const based = rebase(next); const moved = based.tracks
+    if (!keepSel) { sel = null; if (onSelection) onSelection(null) } else if (sel && based.dt) sel = { ...sel, t0: sel.t0 + based.dt, t1: sel.t1 + based.dt }
     api.setTracks(moved, { fit: false })
     if (onEdit) onEdit({ label, tracks: moved.map(tr => ({ ...tr })), before })
   }
@@ -336,6 +368,13 @@ export function createTimeline (container, { ruler = secondsRuler(), stripHeight
     canvas.focus({ preventScroll: true })
     if (h.kind === 'trimL' || h.kind === 'trimR') drag = { kind: h.kind, t: h.kind === 'trimL' ? dur.t0 : dur.t1 }
     else if (h.kind === 'slide') { drag = { kind: 'slide', id: h.id, x0: x, dt: 0 }; canvas.style.cursor = 'grabbing' }
+    else if (h.kind === 'point') {
+      const tr = tracks.find(k => k.id === h.id); const p = tr.points[h.index]
+      drag = { kind: 'point', id: h.id, index: h.index, i: h.i, x0: x, y0: yOf(e), t: p.t, v: p.v, moved: false, ranges: { [tr.id]: rangeOf(tr) } }
+    } else if (h.kind === 'offset') {
+      const ranges = {}; for (const tr of tracks) if (!sel.ids || sel.ids.includes(tr.id)) ranges[tr.id] = rangeOf(tr)
+      drag = { kind: 'offset', y0: yOf(e), t0: sel.t0, t1: sel.t1, dv: {}, ranges }
+    }
     else drag = { kind: 'select', ids: h.kind === 'strip' ? [h.id] : null, x0: x, a: inTake(xToTime(x)), b: inTake(xToTime(x)), moved: false }
     e.preventDefault(); invalidate()
   }
@@ -344,9 +383,20 @@ export function createTimeline (container, { ruler = secondsRuler(), stripHeight
     if (drag) {
       if (drag.kind === 'select') { drag.b = inTake(xToTime(x)); if (Math.abs(x - drag.x0) > 3) drag.moved = true }
       else if (drag.kind === 'slide') drag.dt = (x - drag.x0) / pps
+      else if (drag.kind === 'point') {
+        const y = yOf(e)
+        if (Math.abs(x - drag.x0) > 2 || Math.abs(y - drag.y0) > 2) drag.moved = true
+        const tr = tracks.find(k => k.id === drag.id); const pts = tr.points; const k = drag.index
+        const lo = k > 0 ? pts[k - 1].t : -Infinity; const hi = k < pts.length - 1 ? pts[k + 1].t : Infinity
+        drag.t = Math.max(lo, Math.min(hi, xToTime(x)))
+        drag.v = whole(tr, scaleOf(tr, drag.i).val(y))
+      } else if (drag.kind === 'offset') {
+        const y = yOf(e)
+        tracks.forEach((tr, i) => { if (drag.ranges[tr.id]) { const sc = scaleOf(tr, i); drag.dv[tr.id] = whole(tr, (drag.y0 - y) / sc.span * (sc.hi - sc.lo)) } })
+      }
       else if (drag.kind === 'trimL') drag.t = Math.max(dur.t0, Math.min(dur.t1 - 4 / pps, xToTime(x)))
       else drag.t = Math.min(dur.t1, Math.max(dur.t0 + 4 / pps, xToTime(x)))
-      hover = { t: drag.kind === 'select' ? drag.b : (drag.t ?? xToTime(x)) }
+      hover = { t: drag.kind === 'select' ? drag.b : drag.kind === 'offset' ? Math.max(drag.t0, Math.min(drag.t1 - 1e-9, xToTime(x))) : (drag.t ?? xToTime(x)) }
       invalidate(); return
     }
     hover = x >= gutter ? { t: xToTime(x) } : null
@@ -362,6 +412,15 @@ export function createTimeline (container, { ruler = secondsRuler(), stripHeight
     else if (d.kind === 'slide') {
       const tr = tracks.find(k => k.id === d.id)
       if (tr && Math.abs(d.dt) * pps >= 1) commit(`slide ${tr.label ?? tr.id} ${d.dt > 0 ? 'later' : 'earlier'} by ${stamp(Math.abs(d.dt))}`, tracks.map(k => (k.id === d.id ? { ...k, points: shift(k.points, d.dt) } : k)))
+    } else if (d.kind === 'point') {
+      const tr = tracks.find(k => k.id === d.id)
+      if (tr && d.moved) commit(`move a point of ${tr.label ?? tr.id} to ${show(d.v, tr.int)} at ${stamp(d.t)}`, tracks.map(k => (k.id === d.id ? { ...k, points: k.points.map((p, j) => (j === d.index ? { t: d.t, v: d.v } : p)) } : k)), { keepSel: true })
+    } else if (d.kind === 'offset') {
+      const ids = Object.keys(d.dv).filter(id => d.dv[id])
+      if (ids.length) {
+        const names = tracks.filter(k => d.dv[k.id]).map(k => `${k.label ?? k.id} by ${d.dv[k.id] > 0 ? '+' : ''}${show(d.dv[k.id], k.int)}`)
+        commit(`${stamp(d.t0)} to ${stamp(d.t1)}: ${names.join(', ')}`, tracks.map(k => (d.dv[k.id] ? { ...k, points: offset(k.points, d.t0, d.t1, d.dv[k.id], k.glide) } : k)), { keepSel: true })
+      }
     } else if (d.kind === 'trimL' && d.t > dur.t0) commit(`trim ${stamp(d.t - dur.t0)} off the start`, trimAll(tracks, d.t, dur.t1))
     else if (d.kind === 'trimR' && d.t < dur.t1) commit(`trim ${stamp(dur.t1 - d.t)} off the end`, trimAll(tracks, dur.t0, d.t))
     invalidate()

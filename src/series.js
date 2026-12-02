@@ -151,6 +151,34 @@ export function thin (pts, tolerance, glide = 'step') {
   return pts.filter((_, i) => keep[i]).map(p => ({ t: p.t, v: p.v }))
 }
 
+/**
+ * Every value in t0..t1 moved by dv, the rest left as it was: a stretch raised or lowered. The
+ * edges get what they need to keep the outside unchanged: for step playback a point where the
+ * stretch begins (at the new value) and one where it ends (back at the old); for linear playback
+ * two points at each edge, a jump.
+ */
+export function offset (pts, t0, t1, dv, glide = 'step') {
+  if (!pts.length || !(t1 > t0) || !dv) return pts.map(p => ({ t: p.t, v: p.v }))
+  const linear = glide === 'linear'
+  const first = pts[0].t; const last = pts[pts.length - 1].t
+  const inside = p => p.t >= t0 && (linear ? p.t <= t1 : p.t < t1)
+  const out = []
+  for (const p of pts) if (p.t < t0) out.push({ t: p.t, v: p.v })
+  if (t0 > first && t0 <= last && !pts.some(p => p.t === t0)) {
+    const v = valueAt(pts, t0, glide)
+    if (linear) out.push({ t: t0, v })
+    out.push({ t: t0, v: v + dv })
+  }
+  for (const p of pts) if (inside(p)) out.push({ t: p.t, v: p.v + dv })
+  if (t1 >= first && t1 < last && !pts.some(p => p.t === t1)) {
+    const v = valueAt(pts, t1, glide)
+    if (linear) out.push({ t: t1, v: v + dv })
+    out.push({ t: t1, v })
+  }
+  for (const p of pts) if (p.t >= t0 && !inside(p)) out.push({ t: p.t, v: p.v })
+  return out
+}
+
 /** Points put back in time order (after a drag has carried one past its neighbour). Same-time points keep their order. */
 export function sorted (pts) {
   return pts.map((p, i) => ({ p, i })).sort((a, b) => byTime(a.p, b.p) || a.i - b.i).map(x => ({ t: x.p.t, v: x.p.v }))
