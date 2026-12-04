@@ -73,8 +73,19 @@ export function secondsRuler ({ gap = 80 } = {}) {
   }
 }
 
-/** Time in beats: bars numbered from 1, beats between them, finer divisions as the zoom allows. */
-export function beatsRuler ({ beatsPerBar = 4, gap = 60 } = {}) {
+/**
+ * Time in beats: bars numbered from 1, beats between them, finer divisions as the zoom allows.
+ * `beat` is how long a beat is in the timeline's own time (1 when the timeline is in beats already).
+ */
+export function beatsRuler ({ beatsPerBar = 4, gap = 60, beat = 1 } = {}) {
+  const inner = beatsIn({ beatsPerBar, gap })
+  if (!(beat > 0) || beat === 1) return inner
+  return {
+    ticks: (t0, t1, pps) => inner.ticks(t0 / beat, t1 / beat, pps * beat).map(k => ({ ...k, t: k.t * beat })),
+    format: t => inner.format(t / beat),
+  }
+}
+function beatsIn ({ beatsPerBar, gap }) {
   return {
     ticks (t0, t1, pps) {
       let bars = 1
