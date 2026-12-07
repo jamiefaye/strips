@@ -7,7 +7,9 @@
   "exports": {
     ".": "./src/index.js",
     "./series.js": "./src/series.js",
-    "./timeline.js": "./src/timeline.js"
+    "./timeline.js": "./src/timeline.js",
+    "./scenes.js": "./src/scenes.js",
+    "./filmstrip.js": "./src/filmstrip.js"
   },
   "scripts": {
     "test": "node --test src/*.test.js"

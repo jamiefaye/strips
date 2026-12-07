@@ -36,11 +36,11 @@
 // cropToSelection(), clearSelection(); onSelection(sel | null) says when it changes.
 // After any edit the strips are moved together so the earliest point is at time 0.
 
+import { createSurface } from './surface.js'
 import { cut, extent, offset, paint, rebase, shift, span, thin, trimAll, valueAt } from './series.js'
 
 const RULER_H = 20
 const MAX_PPS = 20000
-const SLACK = 512   // the canvas is allocated in steps of this many CSS px
 const COLORS = ['#6cf', '#fc6', '#9e6', '#f8a', '#c9f', '#6ec', '#fa6', '#9af']
 const THEME = {
   bg: '#1c1c1c', strip: '#242424', stripAlt: '#202020', band: 'rgba(255,255,255,0.05)', line: '#3a3a3a',
@@ -117,22 +117,18 @@ export function createTimeline (container, { ruler = secondsRuler(), stripHeight
   let dur = { t0: 0, t1: 1 }
   let pps = 100; let t0 = 0
   let playhead = null; let hover = null
-  let raf = 0; let dead = false; let fitted = false
-  let alloc = { w: 0, h: 0, dpr: 0 }; let lastW = 0   // the canvas as allocated (CSS px), and the width last drawn for
+  let fitted = false
   let sel = null       // { t0, t1, ids: null (every strip) | [id] }
   let drag = null      // the gesture under way: { kind: 'select' | 'slide' | 'trimL' | 'trimR', ... }
 
-  // the container's own window: it may be a popup of the page that runs this code
-  const doc = container.ownerDocument
-  const win = doc.defaultView || window
-  const prevPosition = container.style.position; const prevOverflow = container.style.overflow
-  if (!container.style.position) container.style.position = 'relative'
-  container.style.overflow = 'hidden'   // the canvas is wider than what is shown
-  const canvas = doc.createElement('canvas')
-  Object.assign(canvas.style, { display: 'block', touchAction: 'none', userSelect: 'none' })
-  container.appendChild(canvas)
-
-  const width = () => container.clientWidth || 600
+  // the canvas, in the container's own window (it may be a popup of the page that runs this code)
+  const surface = createSurface(container, {
+    height: () => height(),
+    draw,
+    widthChanged () { if (fitted) { pps = fitPps(); t0 = Math.min(0, dur.t0) - 12 / pps } else { pps = Math.max(pps, fitPps()); clampScroll() } },
+  })
+  const { canvas, win, invalidate, render } = surface
+  const width = surface.width
   const height = () => RULER_H + Math.max(1, tracks.length) * stripHeight
   const area = () => Math.max(50, width() - gutter)          // px of the time axis
   const timeToX = t => gutter + (t - t0) * pps
@@ -140,10 +136,6 @@ export function createTimeline (container, { ruler = secondsRuler(), stripHeight
   const length = () => Math.max(1e-6, dur.t1 - Math.min(0, dur.t0))
   const fitPps = () => Math.min(MAX_PPS, (area() - 24) / length())
 
-  function invalidate () {
-    if (raf || dead) return
-    raf = win.requestAnimationFrame(() => { raf = 0; render() })
-  }
   function clampScroll () {
     const lo = Math.min(0, dur.t0) - 12 / pps
     const hi = Math.max(lo, dur.t1 + 12 / pps - area() / pps)
@@ -273,27 +265,7 @@ export function createTimeline (container, { ruler = secondsRuler(), stripHeight
     return s + '…'
   }
 
-  function render () {
-    if (dead) return
-    const w = width(); const h = height()
-    const dpr = win.devicePixelRatio || 1
-    // The canvas is kept wider than the container (which clips it) and made again only when the
-    // container outgrows it (a wider screen), the strips change in number or the pixel ratio changes. Making a canvas
-    // again empties it, and on some screens that empty frame shows: a drag of the window's edge
-    // flashed at every step when the canvas followed the width exactly.
-    // As wide as the screen it is on from the start, so no drag of a window's edge ever makes it again.
-    const screenW = (win.screen && win.screen.width) || 0
-    if (alloc.w < w || alloc.h !== h || alloc.dpr !== dpr) {
-      alloc = { w: Math.max(Math.ceil(w / SLACK) * SLACK, screenW), h, dpr }
-      canvas.width = Math.round(alloc.w * dpr); canvas.height = Math.round(h * dpr)
-      canvas.style.width = alloc.w + 'px'; canvas.style.height = h + 'px'
-    }
-    if (w !== lastW) {
-      lastW = w
-      if (fitted) { pps = fitPps(); t0 = Math.min(0, dur.t0) - 12 / pps } else { pps = Math.max(pps, fitPps()); clampScroll() }
-    }
-    const ctx = canvas.getContext('2d')
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  function draw (ctx, w, h, dpr) {
     ctx.fillStyle = C.bg; ctx.fillRect(0, 0, w, h)
     tracks.forEach((tr, i) => drawStrip(ctx, tr, i, w))
     if (!tracks.length) { ctx.fillStyle = C.dim; ctx.font = C.font; ctx.textBaseline = 'middle'; ctx.textAlign = 'left'; ctx.fillText('nothing recorded here', gutter + 10, RULER_H + stripHeight / 2) }
@@ -485,24 +457,6 @@ export function createTimeline (container, { ruler = secondsRuler(), stripHeight
   canvas.addEventListener('pointercancel', onUp)
   canvas.addEventListener('pointerleave', onLeave)
   canvas.addEventListener('keydown', onKey)
-  // A resize is drawn at once, inside the observer's callback (which runs before that frame is
-  // painted), not a frame later: a frame late shows the old picture stretched to the new width at
-  // every step of a drag. The window's own resize event is a second way in, for a window whose
-  // observer is slow to report.
-  const onResize = () => { if (raf) { try { win.cancelAnimationFrame(raf) } catch (e) { /* */ } raf = 0 } render() }
-  const ro = win.ResizeObserver ? new win.ResizeObserver(onResize) : null
-  if (ro) ro.observe(container)
-  win.addEventListener('resize', onResize)
-  // moved to a screen with another pixel ratio: nothing resized, but the canvas has to be made again
-  let dprQuery = null
-  const onDpr = () => { watchDpr(); render() }
-  function watchDpr () {
-    if (dprQuery) dprQuery.removeEventListener('change', onDpr)
-    dprQuery = win.matchMedia ? win.matchMedia(`(resolution: ${win.devicePixelRatio || 1}dppx)`) : null
-    if (dprQuery) dprQuery.addEventListener('change', onDpr, { once: true })
-  }
-  watchDpr()
-
   const api = {
     canvas,
     /** The window the view is in: run a playhead on its frames (`tl.window.requestAnimationFrame`), not the opener's. */
@@ -551,13 +505,8 @@ export function createTimeline (container, { ruler = secondsRuler(), stripHeight
     get view () { return { pps, t0, playhead, t1: dur.t1 } },
     render,
     destroy () {
-      dead = true
-      try { if (raf) win.cancelAnimationFrame(raf) } catch (e) { /* its window has gone */ }
-      if (ro) ro.disconnect()
-      try { win.removeEventListener('resize', onResize); if (dprQuery) dprQuery.removeEventListener('change', onDpr) } catch (e) { /* its window has gone */ }
       for (const [ev, fn] of [['wheel', onWheel], ['pointerdown', onDown], ['pointermove', onMove], ['pointerup', onUp], ['pointercancel', onUp], ['pointerleave', onLeave], ['keydown', onKey]]) canvas.removeEventListener(ev, fn)
-      canvas.remove()
-      container.style.position = prevPosition; container.style.overflow = prevOverflow
+      surface.destroy()
     },
   }
   return api

@@ -1,0 +1,83 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>strips: film strip</title>
+    <style>
+      body { margin: 0; background: #111; color: #ddd; font: 13px system-ui, sans-serif; }
+      #bar { padding: 6px 10px; }
+      #bar button { font: inherit; background: #333; color: #ddd; border: 1px solid #666; padding: 1px 8px; }
+      #fs { margin: 0 10px; border: 1px solid #444; }
+      pre { margin: 10px; color: #9a9; font: 11px ui-monospace, Menlo, monospace; white-space: pre-wrap; }
+    </style>
+  </head>
+  <body>
+    <!-- Scratch page for the film strip: made-up scenes, some with a picture, a playhead that runs
+         when asked. ?mode=scene starts with every frame the same width. Serve the strips folder
+         with any static server. -->
+    <div id="bar">
+      <button id="mode">by scene</button> <button id="fit">fit</button> <button id="in">+</button> <button id="out">-</button>
+      <button id="play">play</button>
+      <button id="dup">again</button> <button id="split">split</button> <button id="mark">mark</button> <button id="del">delete</button> <button id="undo">undo</button>
+      <span id="note"></span>
+    </div>
+    <div id="fs"></div>
+    <pre id="text"></pre>
+    <script type="module">
+      import { createFilmstrip, scenes as model } from '../src/index.js'
+      const q = new URLSearchParams(location.search)
+      const durs = [4, 12, 2, 0, 30, 6, 1.5, 45, 8, 3, 20, 5]
+      let row = durs.map((dur, i) => ({
+        dur, mark: i === 4 || i === 7, key: i === 2,
+        sketch: `// scene ${i}\nosc(${10 + i * 7}, 0.1, ${i % 3})\n  .rotate(${(i * 0.3).toFixed(1)})\n  .kaleid(${2 + i % 5})\n  .out()`,
+        cues: i % 3 === 1 ? [{ n: 1, at: 1 }, { n: 2, at: dur * 0.6 }] : i === 4 ? [{ n: 3, at: 10 }, { n: 1, at: 14 }, { n: 3, at: 40 }] : [],
+      }))
+      // a made-up picture for two scenes in three, keyed by the sketch's text as a host would
+      const pics = new Map()
+      const pictureOf = (s) => {
+        if (pics.has(s.sketch)) return pics.get(s.sketch)
+        const n = Number(/scene (\d+)/.exec(s.sketch)?.[1] ?? 0)
+        if (n % 3 === 2) { pics.set(s.sketch, null); return null }
+        const c = document.createElement('canvas'); c.width = 160; c.height = 90
+        const g = c.getContext('2d')
+        for (let x = 0; x < 160; x += 4) { g.fillStyle = `hsl(${n * 47 + x * (1 + n % 4)}, 80%, ${30 + 25 * Math.sin(x / (3 + n))}%)`; g.fillRect(x, 0, 4, 90) }
+        g.fillStyle = '#000a'; g.beginPath(); g.arc(80, 45, 20 + n * 2, 0, 7); g.fill()
+        pics.set(s.sketch, c); return c
+      }
+      const asText = list => list.map(s => `//+ ${s.dur}${s.mark ? ' mark' : ''}\n${(s.cues || []).map(c => `//@ cue ${c.n} at ${c.at}\n`).join('')}${s.sketch}`).join('\n\n\n\n')
+      const note = document.getElementById('note'); const undo = []
+      const showText = () => { document.getElementById('text').textContent = row.map((s, i) => `${i}: ${s.dur}s ${s.mark ? 'mark ' : ''}${(s.cues || []).map(c => `cue${c.n}@${c.at}`).join(' ')}  ${s.sketch.split('\n')[0]}`).join('\n') }
+      let at = 0; let playing = false; let last = 0
+      const fs = createFilmstrip(document.getElementById('fs'), {
+        mode: q.get('mode') === 'scene' ? 'scene' : 'time',
+        picture: pictureOf,
+        toText: asText,
+        fromText: text => text.split(/\n{4,}/).filter(t => t.trim()).map(t => ({ dur: Number(/^\/\/\+ ([\d.]+)/.exec(t)?.[1] ?? 0), sketch: t.split('\n').filter(l => !l.startsWith('//+') && !l.startsWith('//@')).join('\n'), cues: [] })),
+        onEdit: (e) => { undo.push(e.before); row = e.scenes; note.textContent = e.label; window.lastEdit = e; showText() },
+        onPick: (i) => { note.textContent = `picked ${i}`; at = model.starts(row)[i]; fs.setPlayhead({ index: i, at: 0 }) },
+        onOpen: (i) => { note.textContent = `open ${i}` },
+      })
+      fs.setScenes(row); showText()
+      window.fs = fs
+      const $ = id => document.getElementById(id)
+      $('mode').onclick = (e) => { fs.setMode(fs.mode === 'time' ? 'scene' : 'time'); e.target.textContent = fs.mode === 'time' ? 'by scene' : 'by time' }
+      if (fs.mode === 'scene') $('mode').textContent = 'by time'
+      $('fit').onclick = () => fs.zoomFit()
+      $('in').onclick = () => fs.zoom(1.5)
+      $('out').onclick = () => fs.zoom(1 / 1.5)
+      $('dup').onclick = () => fs.duplicateSelection()
+      $('split').onclick = () => fs.splitAt()
+      $('mark').onclick = () => fs.toggleMark()
+      $('del').onclick = () => fs.deleteSelection()
+      $('undo').onclick = () => { if (undo.length) { row = undo.pop(); fs.setScenes(row, { fit: false }); showText(); note.textContent = 'undone' } }
+      $('play').onclick = () => { playing = !playing; last = performance.now(); if (playing) requestAnimationFrame(tick) }
+      function tick (now) {
+        if (!playing) return
+        at += (now - last) / 1000; last = now
+        if (at >= model.total(row)) at = 0
+        fs.setPlayhead(model.sceneAt(row, at))
+        requestAnimationFrame(tick)
+      }
+    </script>
+  </body>
+</html>
