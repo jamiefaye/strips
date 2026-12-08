@@ -468,6 +468,20 @@ export function createFilmstrip (container, {
       commit(`${named(sel.from, sel.to)} ${on ? 'key' : 'not key'}`, next, { select: sel })
       return true
     },
+    /**
+     * How long scenes stay, typed: the selected ones, or `from..to` when given (a host's field
+     * for the scene that is up). 0 is the player's default. One edit however many scenes.
+     */
+    setDuration (dur, from = sel && sel.from, to = sel && sel.from !== undefined ? sel.to : from) {
+      if (from === undefined || from === null || !editable || !scenes[from] || !(dur >= 0)) return false
+      to = Math.min(scenes.length - 1, Math.max(from, to))
+      let next = scenes
+      for (let i = from; i <= to; i++) next = dur > 0 ? setDur(next, i, dur) : setDur(next, i, 0, 0)
+      const now = next[from].dur
+      if (next.every((sc, i) => sc.dur === scenes[i].dur)) return false
+      commit(`${named(from, to)} ${now > 0 ? (to > from ? 'stay' : 'stays') + ' ' + secs(now) : 'on the default time'}`, next, { select: sel })
+      return true
+    },
     /** The selected scenes as the host's text (null with no scenes selected or no `toText`). */
     copyText () {
       if (!toText || !sel || sel.from === undefined) return null
