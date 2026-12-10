@@ -15,7 +15,8 @@
 //
 // The host gives the pictures: picture(scene, index) returns something a canvas can draw (an
 // image, a canvas, a bitmap) or nothing, and calls fs.invalidate() when one arrives. A frame
-// with no picture shows the scene's first lines on a colour of its own.
+// with no picture shows the scene's first lines on a colour of its own; `text(scene)` is the
+// host's say in what those lines are read from (data it would fold away, say), else the sketch.
 //
 // Looking: wheel scrolls, ctrl/cmd + wheel (or a pinch) zooms about the pointer.
 //
@@ -83,10 +84,11 @@ function linesOf (text, n) {
 
 export function createFilmstrip (container, {
   mode: mode0 = 'time', frameHeight = 96, sceneWidth = 150, defaultDur = 2, theme = {}, editable = true, follow = true,
-  picture = null, cueLabel = c => (c.n === undefined ? '' : String(c.n)),
+  picture = null, text = null, cueLabel = c => (c.n === undefined ? '' : String(c.n)),
   toText = null, fromText = null, emptyText = 'no scenes here',
   onEdit = null, onPick = null, onOpen = null, onSelection = null,
 } = {}) {
+  const shownText = (sc) => { if (text) { try { const t = text(sc); if (typeof t === 'string') return t } catch (e) {} } return sc.sketch }
   const C = { ...THEME, ...theme }
   let mode = mode0 === 'scene' ? 'scene' : 'time'
   let scenes = []
@@ -157,7 +159,7 @@ export function createFilmstrip (container, {
     }
     if (x + w - textX > 24) {
       ctx.font = C.code; ctx.textBaseline = 'top'; ctx.textAlign = 'left'; ctx.fillStyle = `hsl(${hue}, 35%, 72%)`
-      linesOf(s.sketch, Math.floor((bodyH - 2) / 12)).forEach((ln, k) => ctx.fillText(clipText(ctx, ln, x + w - textX - 4), textX, bodyTop + 3 + k * 12))
+      linesOf(shownText(s), Math.floor((bodyH - 2) / 12)).forEach((ln, k) => ctx.fillText(clipText(ctx, ln, x + w - textX - 4), textX, bodyTop + 3 + k * 12))
     }
     // its own line: number, how long, mark
     ctx.fillStyle = `hsl(${hue}, 35%, ${picked ? 34 : 26}%)`; ctx.fillRect(x, top, w, HEAD_H)
