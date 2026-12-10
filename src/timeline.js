@@ -24,7 +24,9 @@
 //   drag in the ruler      select a range of every strip
 //   drag a strip's bar     slide that strip in time against the others (the bar along its top)
 //   drag the take's ends   trim the start or the end of every strip (the lines at its two ends, in the ruler)
-//   drag a point           move it: up and down is its value, sideways its time (no further than its neighbours)
+//   drag a point           move it: up and down is its value, sideways its time. Dragged past a neighbour it
+//                          takes that point's place (the neighbour is back if the drag comes back); the
+//                          first and the last point of a strip are not passed
 //   drag inside a selection, up or down: raise or lower that stretch (each strip by the same share of its height)
 //   Option/Alt + drag in a strip, or any drag there with the brush on (setTool('draw')): draw the
 //                          curve; what was under the stroke is replaced, thinned to what can be seen
@@ -32,7 +34,8 @@
 //                          removed, the strips stay in step); in one strip the value holds across
 //                          the hole (the others must not slip). Shift does the other of the two.
 //   Escape                 no selection
-// The same from code, for a host's buttons: getSelection(), deleteSelection({ ripple }),
+//   Cmd/Ctrl + A           select every strip, from the first point to the last
+// The same from code, for a host's buttons: getSelection(), selectAll(), deleteSelection({ ripple }),
 // cropToSelection(), clearSelection(); onSelection(sel | null) says when it changes.
 // After any edit the strips are moved together so the earliest point is at time 0.
 
@@ -153,6 +156,11 @@ export function createTimeline (container, { ruler = secondsRuler(), stripHeight
     fitted = true; invalidate()
   }
 
+  // A point dragged to (t, v): the points it has gone past are gone, the rest as they were. Worked
+  // out from the strip as it was when the drag began, so coming back restores what was passed.
+  function movedPoint (pts, k, t, v) {
+    return [...pts.slice(0, k).filter(p => p.t <= t), { t, v }, ...pts.slice(k + 1).filter(p => p.t >= t)]
+  }
   // value -> y inside a strip: the track's own range when it gives one, else what the points span
   function rangeOf (tr) {
     const e = extent(tr.points)
@@ -176,7 +184,7 @@ export function createTimeline (container, { ruler = secondsRuler(), stripHeight
   function previewOf (tr) {
     if (!drag) return tr.points
     if (drag.kind === 'slide' && drag.id === tr.id && drag.dt) return shift(tr.points, drag.dt)
-    if (drag.kind === 'point' && drag.id === tr.id && drag.moved) return tr.points.map((p, k) => (k === drag.index ? { t: drag.t, v: drag.v } : p))
+    if (drag.kind === 'point' && drag.id === tr.id && drag.moved) return movedPoint(tr.points, drag.index, drag.t, drag.v)
     if (drag.kind === 'offset' && drag.dv[tr.id]) return offset(tr.points, drag.t0, drag.t1, drag.dv[tr.id], tr.glide)
     if (drag.kind === 'draw' && drag.id === tr.id) return paint(tr.points, strokeOf(drag, tr), tr.glide)
     return tr.points
@@ -402,7 +410,8 @@ export function createTimeline (container, { ruler = secondsRuler(), stripHeight
         const y = yOf(e)
         if (Math.abs(x - drag.x0) > 2 || Math.abs(y - drag.y0) > 2) drag.moved = true
         const tr = tracks.find(k => k.id === drag.id); const pts = tr.points; const k = drag.index
-        const lo = k > 0 ? pts[k - 1].t : -Infinity; const hi = k < pts.length - 1 ? pts[k + 1].t : Infinity
+        // (past its neighbours, which it then replaces, but not past the strip's two ends)
+        const lo = k > 0 ? pts[0].t : -Infinity; const hi = k < pts.length - 1 ? pts[pts.length - 1].t : Infinity
         drag.t = Math.max(lo, Math.min(hi, xToTime(x)))
         drag.v = whole(tr, scaleOf(tr, drag.i).val(y))
       } else if (drag.kind === 'offset') {
@@ -432,7 +441,10 @@ export function createTimeline (container, { ruler = secondsRuler(), stripHeight
       if (stroke.length > 1) commit(`draw ${tr.label ?? tr.id} from ${stamp(stroke[0].t)} to ${stamp(stroke[stroke.length - 1].t)} (${stroke.length} points)`, tracks.map(k => (k.id === d.id ? { ...k, points: paint(k.points, stroke, k.glide) } : k)), { keepSel: true })
     } else if (d.kind === 'point') {
       const tr = tracks.find(k => k.id === d.id)
-      if (tr && d.moved) commit(`move a point of ${tr.label ?? tr.id} to ${show(d.v, tr.int)} at ${stamp(d.t)}`, tracks.map(k => (k.id === d.id ? { ...k, points: k.points.map((p, j) => (j === d.index ? { t: d.t, v: d.v } : p)) } : k)), { keepSel: true })
+      if (tr && d.moved) {
+        const points = movedPoint(tr.points, d.index, d.t, d.v); const gone = tr.points.length - points.length
+        commit(`move a point of ${tr.label ?? tr.id} to ${show(d.v, tr.int)} at ${stamp(d.t)}${gone ? ` (over ${gone} other${gone === 1 ? '' : 's'})` : ''}`, tracks.map(k => (k.id === d.id ? { ...k, points } : k)), { keepSel: true })
+      }
     } else if (d.kind === 'offset') {
       const ids = Object.keys(d.dv).filter(id => d.dv[id])
       if (ids.length) {
@@ -445,6 +457,7 @@ export function createTimeline (container, { ruler = secondsRuler(), stripHeight
   }
   const onLeave = () => { if (!drag) { hover = null; invalidate() } }
   const onKey = (e) => {
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === 'a' || e.key === 'A')) { if (api.selectAll()) { e.preventDefault(); e.stopPropagation() } return }
     if (!editable) return
     if ((e.key === 'Delete' || e.key === 'Backspace') && sel) { e.preventDefault(); e.stopPropagation(); api.deleteSelection({ ripple: e.shiftKey ? !!sel.ids : !sel.ids }) }
     else if (e.key === 'Escape' && sel) { e.preventDefault(); e.stopPropagation(); setSel(null) }
@@ -475,6 +488,8 @@ export function createTimeline (container, { ruler = secondsRuler(), stripHeight
     /** The selection: { t0, t1, ids: null (every strip) | [id] } or null. */
     getSelection: () => (sel ? { ...sel } : null),
     clearSelection: () => setSel(null),
+    /** Every strip, from the first point to the last. False when there is nothing to select. */
+    selectAll () { const s = span(tracks); if (!(s.t1 > s.t0)) return false; setSel({ t0: s.t0, t1: s.t1, ids: null }); return true },
     /**
      * Take the selection out. ripple: the rest closes up (the default across every strip);
      * not: the value holds across the hole (the default in one strip, so it stays in step with the others).

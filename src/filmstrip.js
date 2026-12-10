@@ -30,6 +30,7 @@
 //   Delete / Backspace     take out the selected cue or scenes
 //   Left / Right           the selection to the scene before or after (Shift keeps the other end)
 //   Enter                  onOpen for the selected scene (onPick when the host gives no onOpen)
+//   Cmd/Ctrl + A           select every scene
 //   Cmd/Ctrl + D           the selected scenes again, after themselves
 //   M / K                  turn the selected scenes' mark, or their key, over
 //   cut, copy, paste       as text, when the host gives toText(scenes) and fromText(text): the
@@ -358,6 +359,7 @@ export function createFilmstrip (container, {
     const done = () => { e.preventDefault(); e.stopPropagation() }
     if ((e.key === 'Delete' || e.key === 'Backspace') && sel && editable) { done(); api.deleteSelection() }
     else if (e.key === 'Escape' && sel) { done(); setSel(null) }
+    else if (cmd && !e.altKey && (e.key === 'a' || e.key === 'A')) { if (api.selectAll()) done() }
     else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && scenes.length && !cmd) {
       done()
       const step = e.key === 'ArrowLeft' ? -1 : 1
@@ -426,6 +428,8 @@ export function createFilmstrip (container, {
     getSelection: () => (sel ? (sel.cue ? { cue: sel.cue.slice() } : { ...sel }) : null),
     select (from, to = from) { if (!scenes.length) return; anchor = from; setSel({ from: Math.max(0, Math.min(from, to)), to: Math.min(scenes.length - 1, Math.max(from, to)) }) },
     clearSelection: () => setSel(null),
+    /** Every scene. False when the row is empty. */
+    selectAll () { if (!scenes.length) return false; anchor = 0; setSel({ from: 0, to: scenes.length - 1 }); return true },
     deleteSelection ({ verb = 'take out' } = {}) {
       if (!sel || !editable) return false
       if (sel.cue) { const [i, k] = sel.cue; commit(`${verb} cue ${cueLabel(scenes[i].cues[k])} of scene ${i}`, removeCue(scenes, i, k)) } else {
