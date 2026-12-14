@@ -84,3 +84,14 @@ test('a flag turns over', () => {
   assert.equal(toggle(row(), 2, 'mark')[2].mark, false)
   assert.equal(toggle(row(), 0, 'key')[0].key, true)
 })
+
+test('patch changes one scene by the host\'s own function, and leaves the list alone when nothing changed', async () => {
+  const { patch } = await import('./scenes.js')
+  const list = [{ dur: 1, sketch: 'a' }, { dur: 2, sketch: 'b' }]
+  const next = patch(list, 1, s => ({ ...s, fx: { name: 'iris' } }))
+  assert.deepEqual(next[1], { dur: 2, sketch: 'b', fx: { name: 'iris' } })
+  assert.equal(next[0], list[0])
+  assert.notEqual(next, list)
+  assert.equal(patch(list, 1, s => s), list)
+  assert.equal(patch(list, 7, s => ({ ...s, dur: 9 })), list)
+})

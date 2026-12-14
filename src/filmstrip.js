@@ -37,21 +37,28 @@
 //   cut, copy, paste       as text, when the host gives toText(scenes) and fromText(text): the
 //                          clipboard holds the host's own file form, so it pastes anywhere
 //   Escape                 no selection
+// How a scene arrives (a transition, say) is the host's: join(scene, index) returns nothing (no
+// box) or { label, on } and the frame shows a small box at its top left, `label >`, filled when
+// `on`. A click on it selects the scene (unless it is in the selection already) and tells the
+// host, which shows its own list: onJoin(index, { rect, event }), rect being the box in the
+// window. The host makes the change with change(label, fn): fn(scene, index) gives each selected
+// scene as it should be, one edit however many.
 // The same from code, for a host's buttons: getSelection(), select(from, to), deleteSelection(),
 // duplicateSelection(), splitAt(index, at), toggleMark(), toggleKey(), copyText(), pasteText(text).
 
 import { createSurface, clipText } from './surface.js'
-import { duplicate, insert, lengthOf, move, moveCue, remove, removeCue, setDur, split, starts, toggle } from './scenes.js'
+import { duplicate, insert, lengthOf, move, moveCue, patch, remove, removeCue, setDur, split, starts, toggle } from './scenes.js'
 
 const RULER_H = 20
 const HEAD_H = 15     // a frame's own line: number, time, mark
 const CUE_H = 16      // the lane along a frame's foot where its cues stand
 const GRAB = 5        // px from a frame's right edge that takes hold of it
 const NEAR = 6        // px from a cue that takes hold of it
+const JOIN_H = 13     // the box that says how a scene arrives
 const NICE = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600]
 const THEME = {
   bg: '#1c1c1c', ruler: '#2b2b2b', text: '#ddd', dim: '#888', line: '#111', playhead: '#f33',
-  select: '#6cf', mark: '#fc6', cue: '#9e6', now: '#fff',
+  select: '#6cf', mark: '#fc6', cue: '#9e6', now: '#fff', join: '#f9c',
   font: '11px ui-monospace, Menlo, monospace', code: '10px ui-monospace, Menlo, monospace',
 }
 
@@ -86,6 +93,7 @@ export function createFilmstrip (container, {
   mode: mode0 = 'time', frameHeight = 96, sceneWidth = 150, defaultDur = 2, theme = {}, editable = true, follow = true,
   picture = null, text = null, cueLabel = c => (c.n === undefined ? '' : String(c.n)),
   toText = null, fromText = null, emptyText = 'no scenes here',
+  join = null, onJoin = null,
   onEdit = null, onPick = null, onOpen = null, onSelection = null,
 } = {}) {
   // the host's text is shown as given, line for line (it chose them); a sketch, its first lines of code
@@ -94,6 +102,20 @@ export function createFilmstrip (container, {
     return linesOf(sc.sketch, n)
   }
   const C = { ...THEME, ...theme }
+  // the box that says how scene i arrives: null (none), or where it is and what it says
+  const joinOf = (sc, i) => { if (!join) return null; try { const j = join(sc, i); return j ? { label: String(j.label || ''), on: !!j.on } : null } catch (e) { return null } }
+  let measure = null   // a context to measure text with, when there is no draw in hand
+  function joinBox (sc, b) {
+    const j = joinOf(sc, b.i)
+    if (!j) return null
+    const x = Math.round(b.x); const w = Math.max(1, Math.round(b.x + b.w) - x - 1)
+    if (w < 16) return null
+    if (!measure) measure = canvas.getContext('2d')
+    measure.font = C.font
+    const full = j.label ? Math.ceil(measure.measureText(j.label + ' >').width) + 8 : 14
+    const bw = full <= w - 8 ? full : 14        // no room for the name: the box alone
+    return { ...j, x: x + 5, y: RULER_H + HEAD_H + 3, w: bw, h: JOIN_H, named: bw === full && !!j.label }
+  }
   let mode = mode0 === 'scene' ? 'scene' : 'time'
   let scenes = []
   let pps = 40; let u0 = 0          // px per unit of the axis (a second, or a scene) and the unit at the left edge
@@ -161,9 +183,17 @@ export function createFilmstrip (container, {
         try { ctx.drawImage(pic, (pw - sw) / 2, 0, sw, ph, x, bodyTop, dw, bodyH); textX = x + dw + 6 } catch (e) { /* not drawable yet */ }
       }
     }
+    const jb = joinBox(s, b)
+    const under = jb && textX < jb.x + jb.w + 4 ? JOIN_H + 3 : 0     // the lines start under the box when it stands over them
     if (x + w - textX > 24) {
       ctx.font = C.code; ctx.textBaseline = 'top'; ctx.textAlign = 'left'; ctx.fillStyle = `hsl(${hue}, 35%, 72%)`
-      shownLines(s, Math.floor((bodyH - 2) / 12)).forEach((ln, k) => ctx.fillText(clipText(ctx, ln, x + w - textX - 4), textX, bodyTop + 3 + k * 12))
+      shownLines(s, Math.floor((bodyH - 2 - under) / 12)).forEach((ln, k) => ctx.fillText(clipText(ctx, ln, x + w - textX - 4), textX, bodyTop + 3 + under + k * 12))
+    }
+    if (jb) {   // how it arrives: `name >` in a box, filled when something is set
+      ctx.fillStyle = jb.on ? C.join : 'rgba(0,0,0,0.6)'; ctx.fillRect(jb.x, jb.y, jb.w, jb.h)
+      ctx.strokeStyle = C.join; ctx.lineWidth = 1; ctx.strokeRect(jb.x + 0.5, jb.y + 0.5, jb.w - 1, jb.h - 1)
+      ctx.font = C.font; ctx.textBaseline = 'top'; ctx.textAlign = 'left'; ctx.fillStyle = jb.on ? '#111' : C.join
+      ctx.fillText(jb.named ? jb.label + ' >' : '>', jb.x + 4, jb.y + 1)
     }
     // its own line: number, how long, mark
     ctx.fillStyle = `hsl(${hue}, 35%, ${picked ? 34 : 26}%)`; ctx.fillRect(x, top, w, HEAD_H)
@@ -263,6 +293,8 @@ export function createFilmstrip (container, {
     const b = frameAt(x)
     if (!b) return null
     const s = scenes[b.i]
+    const jb = editable && onJoin ? joinBox(s, b) : null
+    if (jb && x >= jb.x - 1 && x <= jb.x + jb.w + 1 && y >= jb.y - 1 && y <= jb.y + jb.h + 1) return { kind: 'join', i: b.i, b, box: jb }
     if (editable && y >= RULER_H + HEAD_H) {
       let best = -1; let d = NEAR + 1
       ;(s.cues || []).forEach((c, k) => { const dx = Math.abs(cueX(b, c.at) - x); if (dx < d && (y >= RULER_H + frameHeight - CUE_H || dx <= 2)) { d = dx; best = k } })
@@ -273,7 +305,7 @@ export function createFilmstrip (container, {
     if (editable && mode === 'time' && x - b.x < GRAB && b.i > 0 && b.w > GRAB * 3) return { kind: 'dur', i: b.i - 1, b: boxes(scenes)[b.i - 1] }
     return { kind: 'frame', i: b.i, b }
   }
-  const CURSOR = { cue: 'ew-resize', dur: 'col-resize', frame: '' }
+  const CURSOR = { cue: 'ew-resize', dur: 'col-resize', join: 'pointer', frame: '' }
 
   function setSel (next) {
     sel = next
@@ -308,7 +340,8 @@ export function createFilmstrip (container, {
     const [x, y] = pt(e); const h = hit(x, y)
     if (!h) { setSel(null); return }
     try { canvas.setPointerCapture(e.pointerId) } catch (err) { /* */ }
-    if (h.kind === 'cue') drag = { kind: 'cue', i: h.i, k: h.k, x0: x, at: scenes[h.i].cues[h.k].at, moved: false }
+    if (h.kind === 'join') drag = { kind: 'join', i: h.i, x0: x, box: h.box, moved: false }
+    else if (h.kind === 'cue') drag = { kind: 'cue', i: h.i, k: h.k, x0: x, at: scenes[h.i].cues[h.k].at, moved: false }
     else if (h.kind === 'dur') drag = { kind: 'dur', i: h.i, x0: x, dur0: lengthOf(scenes[h.i], defaultDur), dur: lengthOf(scenes[h.i], defaultDur), moved: false }
     else {
       const inSel = sel && sel.from !== undefined && h.i >= sel.from && h.i <= sel.to && !e.shiftKey
@@ -338,7 +371,13 @@ export function createFilmstrip (container, {
     if (!drag) return
     const d = drag; drag = null
     try { canvas.releasePointerCapture(e.pointerId) } catch (err) { /* */ }
-    if (d.kind === 'cue') {
+    if (d.kind === 'join') {
+      if (!d.moved) {
+        if (!(sel && sel.from !== undefined && d.i >= sel.from && d.i <= sel.to)) { anchor = d.i; setSel({ from: d.i, to: d.i }) }
+        const r = canvas.getBoundingClientRect()
+        onJoin(d.i, { rect: { left: r.left + d.box.x, top: r.top + d.box.y, right: r.left + d.box.x + d.box.w, bottom: r.top + d.box.y + d.box.h }, event: e })
+      }
+    } else if (d.kind === 'cue') {
       if (d.moved) { const r = moveCue(scenes, d.i, d.k, d.at); commit(`cue ${cueLabel(scenes[d.i].cues[d.k])} of scene ${d.i} at ${secs(d.at)}`, r.scenes, { select: { cue: [d.i, r.k] } }) } else setSel({ cue: [d.i, d.k] })
     } else if (d.kind === 'dur') {
       if (d.moved && d.dur !== d.dur0) commit(`scene ${d.i} stays ${secs(d.dur)} (was ${secs(d.dur0)})`, setDur(scenes, d.i, d.dur), { select: sel })
@@ -476,6 +515,19 @@ export function createFilmstrip (container, {
       const on = !scenes[sel.from].key
       for (let i = sel.from; i <= sel.to; i++) if (!!scenes[i].key !== on) next = toggle(next, i, 'key')
       commit(`${named(sel.from, sel.to)} ${on ? 'key' : 'not key'}`, next, { select: sel })
+      return true
+    },
+    /**
+     * A change of the host's own to the selected scenes, or to `from..to` when given: fn(scene, index)
+     * returns the scene as it should be (the same object for no change). One edit; false when nothing changed.
+     */
+    change (label, fn, from = sel && sel.from, to = sel && sel.from !== undefined ? sel.to : from) {
+      if (from === undefined || from === null || !editable || !scenes[from] || typeof fn !== 'function') return false
+      to = Math.min(scenes.length - 1, Math.max(from, to))
+      let next = scenes
+      for (let i = from; i <= to; i++) next = patch(next, i, sc => fn(sc, i))
+      if (next === scenes) return false
+      commit(label, next, { select: sel })
       return true
     },
     /**

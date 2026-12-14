@@ -120,6 +120,14 @@ export function addCue (scenes, i, cue) {
 }
 
 /** A flag of scene i (`mark`, `key`) turned over. */
+/** Scene i as `fn(scene)` gives it (a host's own field, one the strip does not know). The same list when nothing changed. */
+export function patch (scenes, i, fn) {
+  const s = scenes[i]
+  if (!s) return scenes
+  const next = fn(s)
+  return next && next !== s ? change(scenes, i, () => next) : scenes
+}
+
 export function toggle (scenes, i, flag) {
   return change(scenes, i, s => ({ ...s, [flag]: !s[flag] }))
 }
