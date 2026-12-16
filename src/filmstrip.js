@@ -43,11 +43,16 @@
 // host, which shows its own list: onJoin(index, { rect, event }), rect being the box in the
 // window. The host makes the change with change(label, fn): fn(scene, index) gives each selected
 // scene as it should be, one edit however many.
+// A scene's numbers are seconds unless the host says otherwise: unit(thing), asked of a scene or
+// a cue, returns nothing (seconds) or { per, step, mark }: how many seconds one of its units is
+// now (a beat at the tempo), the step a drag moves it by, and what to write after the number.
+// The strip draws and drags by it and leaves the numbers in the host's own count; retime() when
+// the answer has changed. setDuration and a playhead's `at` are seconds.
 // The same from code, for a host's buttons: getSelection(), select(from, to), deleteSelection(),
 // duplicateSelection(), splitAt(index, at), toggleMark(), toggleKey(), copyText(), pasteText(text).
 
 import { createSurface, clipText } from './surface.js'
-import { duplicate, insert, lengthOf, move, moveCue, patch, remove, removeCue, setDur, split, starts, toggle } from './scenes.js'
+import { duplicate, insert, move, moveCue, patch, remove, removeCue, setDur, split, starts, toggle } from './scenes.js'
 
 const RULER_H = 20
 const HEAD_H = 15     // a frame's own line: number, time, mark
@@ -93,7 +98,7 @@ export function createFilmstrip (container, {
   mode: mode0 = 'time', frameHeight = 96, sceneWidth = 150, defaultDur = 2, theme = {}, editable = true, follow = true,
   picture = null, text = null, cueLabel = c => (c.n === undefined ? '' : String(c.n)),
   toText = null, fromText = null, emptyText = 'no scenes here',
-  join = null, onJoin = null,
+  join = null, onJoin = null, unit = null,
   onEdit = null, onPick = null, onOpen = null, onSelection = null,
 } = {}) {
   // the host's text is shown as given, line for line (it chose them); a sketch, its first lines of code
@@ -133,9 +138,23 @@ export function createFilmstrip (container, {
   const { canvas, win, invalidate } = surface
   const width = surface.width
 
+  // ---- what a scene's numbers are counted in ----
+  // Seconds, unless the host says otherwise: `unit(thing)` for a scene or a cue gives
+  // { per, step, mark }: seconds to one of its units now (a beat at the tempo), the step a drag
+  // moves by, and what to write after the number ('b'). The numbers themselves stay the host's.
+  const unitOf = (thing) => {
+    let u = null
+    if (unit && thing) { try { u = unit(thing) } catch (e) { u = null } }
+    return { per: u && u.per > 0 ? u.per : 1, step: u && u.step > 0 ? u.step : 0.01, mark: (u && u.mark) || '' }
+  }
+  const lenS = s => (s && s.dur > 0 ? s.dur * unitOf(s).per : defaultDur)       // a scene's length in seconds, as drawn
+  const cueS = c => c.at * unitOf(c).per                                         // a cue's time in seconds
+  const stepped = (v, thing) => { const st = unitOf(thing).step; return Math.round(Math.round(v / st) * st * 1000) / 1000 }
+  const said = (v, thing) => { const u = unitOf(thing); return u.mark ? `${Number(v.toFixed(2))} ${u.mark}` : secs(v) }
+
   // ---- the axis: where each scene starts, in its units ----
   const shown = () => (drag && drag.kind === 'dur' && drag.moved ? setDur(scenes, drag.i, drag.dur) : drag && drag.kind === 'cue' && drag.moved ? moveCue(scenes, drag.i, drag.k, drag.at).scenes : scenes)
-  const edges = list => (mode === 'time' ? starts(list, defaultDur) : list.map((s, i) => i).concat(list.length))
+  const edges = list => (mode === 'time' ? starts(list, lenS) : list.map((s, i) => i).concat(list.length))
   const length = list => Math.max(1e-6, edges(list)[list.length] || 0)
   const pad = () => 10 / pps
   const minPps = () => (scenes.length ? Math.max(1e-3, (width() - 20) / length(scenes)) : 1)
@@ -157,7 +176,7 @@ export function createFilmstrip (container, {
   // a frame's box, and the time in a scene at x
   function boxes (list) {
     const e = edges(list)
-    return list.map((s, i) => ({ i, x: xOfU(e[i]), w: (e[i + 1] - e[i]) * pps, len: lengthOf(s, defaultDur) }))
+    return list.map((s, i) => ({ i, x: xOfU(e[i]), w: (e[i + 1] - e[i]) * pps, len: lenS(s) }))
   }
   const cueX = (b, at) => b.x + Math.min(1, at / b.len) * b.w
 
@@ -201,16 +220,16 @@ export function createFilmstrip (container, {
     ctx.font = C.font; ctx.textBaseline = 'top'; ctx.textAlign = 'left'
     if (s.mark) { ctx.fillStyle = C.mark; ctx.beginPath(); ctx.moveTo(x + w - 11, top + 2); ctx.lineTo(x + w - 3, top + 2); ctx.lineTo(x + w - 3, top + 12); ctx.lineTo(x + w - 7, top + 8.5); ctx.lineTo(x + w - 11, top + 12); ctx.fill() }
     ctx.fillStyle = C.text
-    const long = `${b.i}  ${s.dur > 0 ? secs(s.dur) : secs(b.len) + ' (default)'}${s.key ? '  key' : ''}`
+    const long = `${b.i}  ${s.dur > 0 ? said(s.dur, s) : secs(b.len) + ' (default)'}${s.key ? '  key' : ''}`
     const room = w - 8 - (s.mark ? 12 : 0)
     if (room > 10) ctx.fillText(ctx.measureText(long).width <= room ? long : clipText(ctx, String(b.i), room), x + 4, top + 2)
     // its cues, along the foot
     const laneTop = top + h - CUE_H
     ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(x, laneTop, w, CUE_H)
     ;(s.cues || []).forEach((c, k) => {
-      const cx = Math.round(cueX(b, c.at))
+      const cx = Math.round(cueX(b, cueS(c)))
       const on = sel && sel.cue && sel.cue[0] === b.i && sel.cue[1] === k
-      const late = c.at > b.len       // past the scene's end: kept, not played
+      const late = cueS(c) > b.len       // past the scene's end: kept, not played
       ctx.fillStyle = on ? C.select : late ? C.dim : C.cue
       ctx.fillRect(cx, top + HEAD_H, 1, bodyH); ctx.fillRect(cx, laneTop, 2, CUE_H)
       ctx.font = C.font; ctx.textBaseline = 'top'; ctx.textAlign = late ? 'right' : 'left'
@@ -234,7 +253,7 @@ export function createFilmstrip (container, {
       }
     } else {
       // every frame the same width: the ruler says when each scene comes up
-      const at = starts(list, defaultDur); let last = -1e9
+      const at = starts(list, lenS); let last = -1e9
       list.forEach((s, i) => {
         const x = Math.round(xOfU(i))
         if (x < -100 || x > w) return
@@ -264,10 +283,10 @@ export function createFilmstrip (container, {
     }
     // what is under the pointer (or being dragged), at the right of the ruler
     let note = ''
-    if (drag && drag.kind === 'dur' && drag.moved) note = `scene ${drag.i} stays ${secs(drag.dur)}`
-    else if (drag && drag.kind === 'cue' && drag.moved) note = `cue ${cueLabel(scenes[drag.i].cues[drag.k])} at ${secs(drag.at)}`
-    else if (hover && list[hover.i]) note = `scene ${hover.i} of ${list.length}   ${secs(hover.at)} in   ${clock(length(scenes) && starts(list, defaultDur)[list.length], 0)} in all`
-    else if (list.length) note = `${list.length} scenes   ${clock(starts(list, defaultDur)[list.length], 0)}`
+    if (drag && drag.kind === 'dur' && drag.moved) note = `scene ${drag.i} stays ${said(drag.dur, scenes[drag.i])}`
+    else if (drag && drag.kind === 'cue' && drag.moved) note = `cue ${cueLabel(scenes[drag.i].cues[drag.k])} at ${said(drag.at, scenes[drag.i].cues[drag.k])}`
+    else if (hover && list[hover.i]) note = `scene ${hover.i} of ${list.length}   ${secs(hover.at)} in   ${clock(length(scenes) && starts(list, lenS)[list.length], 0)} in all`
+    else if (list.length) note = `${list.length} scenes   ${clock(starts(list, lenS)[list.length], 0)}`
     if (note) {
       ctx.font = C.font; ctx.textBaseline = 'top'; ctx.textAlign = 'right'
       const tw = ctx.measureText(note).width
@@ -297,7 +316,7 @@ export function createFilmstrip (container, {
     if (jb && x >= jb.x - 1 && x <= jb.x + jb.w + 1 && y >= jb.y - 1 && y <= jb.y + jb.h + 1) return { kind: 'join', i: b.i, b, box: jb }
     if (editable && y >= RULER_H + HEAD_H) {
       let best = -1; let d = NEAR + 1
-      ;(s.cues || []).forEach((c, k) => { const dx = Math.abs(cueX(b, c.at) - x); if (dx < d && (y >= RULER_H + frameHeight - CUE_H || dx <= 2)) { d = dx; best = k } })
+      ;(s.cues || []).forEach((c, k) => { const dx = Math.abs(cueX(b, cueS(c)) - x); if (dx < d && (y >= RULER_H + frameHeight - CUE_H || dx <= 2)) { d = dx; best = k } })
       if (best >= 0) return { kind: 'cue', i: b.i, k: best, b }
     }
     if (editable && mode === 'time' && b.x + b.w - x <= GRAB && b.w > GRAB * 3) return { kind: 'dur', i: b.i, b }
@@ -342,7 +361,7 @@ export function createFilmstrip (container, {
     try { canvas.setPointerCapture(e.pointerId) } catch (err) { /* */ }
     if (h.kind === 'join') drag = { kind: 'join', i: h.i, x0: x, box: h.box, moved: false }
     else if (h.kind === 'cue') drag = { kind: 'cue', i: h.i, k: h.k, x0: x, at: scenes[h.i].cues[h.k].at, moved: false }
-    else if (h.kind === 'dur') drag = { kind: 'dur', i: h.i, x0: x, dur0: lengthOf(scenes[h.i], defaultDur), dur: lengthOf(scenes[h.i], defaultDur), moved: false }
+    else if (h.kind === 'dur') drag = { kind: 'dur', i: h.i, x0: x, dur0: lenS(scenes[h.i]) / unitOf(scenes[h.i]).per, dur: lenS(scenes[h.i]) / unitOf(scenes[h.i]).per, moved: false }
     else {
       const inSel = sel && sel.from !== undefined && h.i >= sel.from && h.i <= sel.to && !e.shiftKey
       drag = { kind: 'move', i: h.i, x0: x, from: inSel ? sel.from : h.i, to: inSel ? sel.to : h.i, dest: h.i, moved: false, shift: e.shiftKey }
@@ -352,11 +371,12 @@ export function createFilmstrip (container, {
     const [x, y] = pt(e)
     if (drag) {
       if (Math.abs(x - drag.x0) > 3) drag.moved = true
-      if (drag.kind === 'dur') drag.dur = Math.max(0.1, Math.round((drag.dur0 + (x - drag.x0) / pps) * 100) / 100)
+      if (drag.kind === 'dur') { const sc = scenes[drag.i]; const u = unitOf(sc); drag.dur = Math.max(Math.max(0.1, u.step), stepped(drag.dur0 + (x - drag.x0) / pps / u.per, sc)) }
       else if (drag.kind === 'cue') {
         // the scene's own box as it stood when the drag began: the cue's time follows the pointer along it
         const b = boxes(scenes)[drag.i]
-        drag.at = Math.max(0, Math.min(b.len, Math.round((x - b.x) / b.w * b.len * 100) / 100))
+        const cue = scenes[drag.i].cues[drag.k]; const per = unitOf(cue).per
+        drag.at = Math.max(0, Math.min(b.len / per, stepped((x - b.x) / b.w * b.len / per, cue)))
       } else if (drag.kind === 'move' && editable) drag.dest = gapAt(x)
       else if (drag.kind === 'move') drag.moved = false
     } else {
@@ -378,9 +398,9 @@ export function createFilmstrip (container, {
         onJoin(d.i, { rect: { left: r.left + d.box.x, top: r.top + d.box.y, right: r.left + d.box.x + d.box.w, bottom: r.top + d.box.y + d.box.h }, event: e })
       }
     } else if (d.kind === 'cue') {
-      if (d.moved) { const r = moveCue(scenes, d.i, d.k, d.at); commit(`cue ${cueLabel(scenes[d.i].cues[d.k])} of scene ${d.i} at ${secs(d.at)}`, r.scenes, { select: { cue: [d.i, r.k] } }) } else setSel({ cue: [d.i, d.k] })
+      if (d.moved) { const r = moveCue(scenes, d.i, d.k, d.at); commit(`cue ${cueLabel(scenes[d.i].cues[d.k])} of scene ${d.i} at ${said(d.at, scenes[d.i].cues[d.k])}`, r.scenes, { select: { cue: [d.i, r.k] } }) } else setSel({ cue: [d.i, d.k] })
     } else if (d.kind === 'dur') {
-      if (d.moved && d.dur !== d.dur0) commit(`scene ${d.i} stays ${secs(d.dur)} (was ${secs(d.dur0)})`, setDur(scenes, d.i, d.dur), { select: sel })
+      if (d.moved && d.dur !== d.dur0) commit(`scene ${d.i} stays ${said(d.dur, scenes[d.i])} (was ${said(d.dur0, scenes[d.i])})`, setDur(scenes, d.i, d.dur), { select: sel })
     } else if (d.moved) {
       const n = d.to - d.from + 1
       if (d.dest < d.from || d.dest > d.to + 1) {
@@ -453,6 +473,8 @@ export function createFilmstrip (container, {
     /** Whether the row can be changed here (a host may show one row to edit and another only to look at and copy from). */
     setEditable (on) { editable = !!on; invalidate() },
     setDefaultDur (d) { if (d > 0 && d !== defaultDur) { defaultDur = d; clampScroll(); invalidate() } },
+    /** What `unit` answers has changed (the tempo moved): the row is laid out again. */
+    retime () { if (fitted) fit(); else clampScroll(); invalidate() },
     /** Where the host's player is: scene `index`, `at` seconds into it. The view follows it into sight. */
     setPlayhead (p) {
       const next = p && scenes[p.index] ? { index: p.index, at: p.at || 0 } : null
@@ -494,7 +516,9 @@ export function createFilmstrip (container, {
     /** Scene `index` made two, `at` seconds in (the playhead's scene and time when not given). */
     splitAt (index = playhead ? playhead.index : -1, at = playhead ? playhead.at : 0) {
       if (!editable || !scenes[index]) return false
-      const next = split(scenes, index, at, defaultDur)
+      // `at` is seconds, as a playhead's is: in the scene's own count it is that many of its units
+      const sc = scenes[index]; const per = unitOf(sc).per
+      const next = split(scenes, index, stepped(at / per, sc), lenS(sc) / per)
       if (next.length === scenes.length) return false
       commit(`scene ${index} split at ${secs(at)}`, next, { select: { from: index + 1, to: index + 1 } })
       anchor = index + 1

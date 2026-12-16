@@ -95,3 +95,16 @@ test('patch changes one scene by the host\'s own function, and leaves the list a
   assert.equal(patch(list, 1, s => s), list)
   assert.equal(patch(list, 7, s => ({ ...s, dur: 9 })), list)
 })
+
+test('a length may come from the host: a scene counted in something else than seconds', () => {
+  const secs = s => (s.dur > 0 ? s.dur * (s.unit === 'b' ? 0.5 : 1) : 2)
+  const list = [{ sketch: 'a', dur: 16, unit: 'b' }, { sketch: 'b', dur: 3 }, { sketch: 'c', dur: 0 }]
+  assert.deepEqual(starts(list, secs), [0, 8, 11, 13])
+  assert.equal(lengthOf(list[0], secs), 8)
+  assert.deepEqual(sceneAt(list, 9, secs), { index: 1, at: 1 })
+  // an edit keeps what the host put on a scene and on a cue
+  const cut = split([{ sketch: 'a', dur: 16, unit: 'b', cues: [{ n: 1, at: 12, unit: 'b' }] }], 0, 8)
+  assert.deepEqual(cut.map(s => [s.dur, s.unit]), [[8, 'b'], [8, 'b']])
+  assert.deepEqual(cut[1].cues, [{ n: 1, at: 4, unit: 'b' }])
+  assert.equal(setDur(list, 0, 20)[0].unit, 'b')
+})

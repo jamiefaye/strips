@@ -5,13 +5,16 @@
 //   dur    seconds it stays; 0 or missing means "the player's default" (every function takes that
 //          default as `def`, 2 when not given)
 //   cues   [{ at, ... }]: things that happen `at` seconds after the scene comes up, kept in order
+// The numbers are in whatever the host counts in (seconds, or for a scene it marks so, beats):
+// nothing here converts. Where a length in seconds is wanted for a scene counted otherwise,
+// `def` may be a function, `def(scene)`, that gives it.
 // Everything else on a scene is carried along untouched. Every edit returns a new list and leaves
 // the one given alone, so the list before an edit is its undo.
 
 const DEF = 2
 
 /** How long a scene stays. */
-export const lengthOf = (scene, def = DEF) => (scene && scene.dur > 0 ? scene.dur : def)
+export const lengthOf = (scene, def = DEF) => (typeof def === 'function' ? def(scene) : scene && scene.dur > 0 ? scene.dur : def)
 
 /** When each scene comes up, and after the last the time the whole row takes: n + 1 numbers. */
 export function starts (scenes, def = DEF) {
