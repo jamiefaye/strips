@@ -113,7 +113,7 @@ const BAR_H = 9      // the bar along the top of a strip's data: its handle
 const GRAB = 6       // px either side of a take's end that takes hold of it
 const NEAR = 6       // px from a point that takes hold of it
 
-export function createTimeline (container, { ruler = secondsRuler(), stripHeight = 56, gutter = 120, theme = {}, onViewChange = null, editable = true, onEdit = null, onSelection = null, tool: tool0 = 'select' } = {}) {
+export function createTimeline (container, { ruler = secondsRuler(), stripHeight = 56, gutter = 120, theme = {}, onViewChange = null, editable = true, onEdit = null, onSelection = null, onDraw = null, tool: tool0 = 'select' } = {}) {
   let tool = tool0 === 'draw' ? 'draw' : 'select'   // what a plain drag in a strip does
   const C = { ...THEME, ...theme }
   let tracks = []
@@ -128,6 +128,7 @@ export function createTimeline (container, { ruler = secondsRuler(), stripHeight
   const surface = createSurface(container, {
     height: () => height(),
     draw,
+    onDraw,
     widthChanged () { if (fitted) { pps = fitPps(); t0 = Math.min(0, dur.t0) - 12 / pps } else { pps = Math.max(pps, fitPps()); clampScroll() } },
   })
   const { canvas, win, invalidate, render } = surface

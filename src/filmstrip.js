@@ -13,6 +13,12 @@
 // scene is as easy to find and to take hold of as a two minute one; the ruler then says when each
 // scene comes up.
 //
+// A third mode, 'grid', is the matrix: every scene a small cell (`gridCell` px wide, zoom makes
+// them bigger or smaller), row after row, as many rows as fit in `gridMaxHeight` (px, or a
+// function) with the wheel for the rest. Select, move, copy, paste, delete and open work as in a
+// row; cues, a scene's length and how it arrives are for the rows. Up and down go by a row.
+// What a frame shows is `show`: 'text', 'picture', 'both' (lines over the picture) or 'stack'
+// (picture above, lines under); setShow(what), setFrameHeight(px).
 // The host gives the pictures: picture(scene, index) returns something a canvas can draw (an
 // image, a canvas, a bitmap) or nothing, and calls fs.invalidate() when one arrives. A frame
 // with no picture shows the scene's first lines on a colour of its own; `text(scene)` is the
@@ -95,11 +101,11 @@ function linesOf (text, n) {
 }
 
 export function createFilmstrip (container, {
-  mode: mode0 = 'time', frameHeight = 96, sceneWidth = 150, defaultDur = 2, theme = {}, editable = true, follow = true,
+  mode: mode0 = 'time', frameHeight: frameHeight0 = 96, show: show0 = 'both', sceneWidth = 150, defaultDur = 2, theme = {}, editable = true, follow = true,
   picture = null, text = null, cueLabel = c => (c.n === undefined ? '' : String(c.n)),
   toText = null, fromText = null, emptyText = 'no scenes here',
-  join = null, onJoin = null, unit = null,
-  onEdit = null, onPick = null, onOpen = null, onSelection = null,
+  join = null, onJoin = null, unit = null, gridCell = 112, gridMaxHeight = 300,
+  onEdit = null, onPick = null, onOpen = null, onSelection = null, onDraw = null,
 } = {}) {
   // the host's text is shown as given, line for line (it chose them); a sketch, its first lines of code
   const shownLines = (sc, n) => {
@@ -114,29 +120,53 @@ export function createFilmstrip (container, {
     const j = joinOf(sc, b.i)
     if (!j) return null
     const x = Math.round(b.x); const w = Math.max(1, Math.round(b.x + b.w) - x - 1)
-    if (w < 16) return null
+    if (w < 16 || mode === 'grid') return null     // a cell of the matrix is for finding a scene, not for setting how it arrives
     if (!measure) measure = canvas.getContext('2d')
     measure.font = C.font
     const full = j.label ? Math.ceil(measure.measureText(j.label + ' >').width) + 8 : 14
     const bw = full <= w - 8 ? full : 14        // no room for the name: the box alone
-    return { ...j, x: x + 5, y: RULER_H + HEAD_H + 3, w: bw, h: JOIN_H, named: bw === full && !!j.label }
+    return { ...j, x: x + 5, y: b.y + HEAD_H + 3, w: bw, h: JOIN_H, named: bw === full && !!j.label }
   }
-  let mode = mode0 === 'scene' ? 'scene' : 'time'
+  const MODES = ['time', 'scene', 'grid']
+  let mode = MODES.includes(mode0) ? mode0 : 'time'
   let scenes = []
+  let frameHeight = frameHeight0
+  const SHOWS = ['text', 'picture', 'both', 'stack']
+  let show = SHOWS.includes(show0) ? show0 : 'both'   // what a frame shows of its scene (see setShow)
   let pps = 40; let u0 = 0          // px per unit of the axis (a second, or a scene) and the unit at the left edge
   let fitted = true
   let playhead = null               // { index, at }
   let sel = null                    // { from, to } (scenes, to >= from; anchor is where a Shift + click measures from) or { cue: [scene, k] }
   let anchor = 0
   let drag = null; let hover = null
+  let width = () => 0               // the surface's, once there is one
+
+  // ---- the matrix ('grid'): every scene a small cell, row after row ----
+  // For finding a scene and going to it, and for moving scenes about: no cue lane, no edge to
+  // drag, no box for how a scene arrives. As many rows as fit in `gridMaxHeight` (a number, or
+  // a function the host answers) are shown and the wheel turns through the rest.
+  const GRID_PAD = 6
+  const grid = () => mode === 'grid'
+  let cellW = Math.max(56, Math.min(360, gridCell)); let rowTop = 0
+  const cellH = () => HEAD_H + Math.round(cellW * 9 / 16) + (show === 'stack' ? 28 : 0)
+  const cols = () => Math.max(1, Math.floor((width() - GRID_PAD * 2) / cellW))
+  const rowsIn = n => Math.max(1, Math.ceil(n / cols()))
+  const gridRows = () => {
+    let maxH = 0
+    try { maxH = typeof gridMaxHeight === 'function' ? gridMaxHeight() : gridMaxHeight } catch (e) { maxH = 0 }
+    return Math.max(1, Math.min(rowsIn(scenes.length), Math.floor(((maxH > 0 ? maxH : 300) - RULER_H - 4) / cellH())))
+  }
+  const gridViewH = () => gridRows() * cellH()
+  function clampGrid () { rowTop = Math.max(0, Math.min(Math.max(0, rowsIn(scenes.length) * cellH() - gridViewH()), rowTop)) }
 
   const surface = createSurface(container, {
-    height: () => RULER_H + frameHeight,
+    height: () => (grid() ? RULER_H + 2 + gridViewH() + 2 : RULER_H + frameHeight),
     draw,
+    onDraw,
     widthChanged () { if (fitted) fit(); else { pps = Math.max(pps, minPps()); clampScroll() } },
   })
   const { canvas, win, invalidate } = surface
-  const width = surface.width
+  width = surface.width
 
   // ---- what a scene's numbers are counted in ----
   // Seconds, unless the host says otherwise: `unit(thing)` for a scene or a cue gives
@@ -161,8 +191,9 @@ export function createFilmstrip (container, {
   const maxPps = () => (mode === 'time' ? 2000 : 800)
   const xOfU = u => (u - u0) * pps
   const uOfX = x => u0 + x / pps
-  function fit () { pps = Math.min(maxPps(), mode === 'scene' ? Math.max(minPps(), Math.min(sceneWidth, maxPps())) : minPps()); u0 = -pad(); clampScroll() }
+  function fit () { if (grid()) { clampGrid(); return } pps = Math.min(maxPps(), mode === 'scene' ? Math.max(minPps(), Math.min(sceneWidth, maxPps())) : minPps()); u0 = -pad(); clampScroll() }
   function clampScroll () {
+    if (grid()) { clampGrid(); return }
     const lo = -pad(); const hi = Math.max(lo, length(scenes) + pad() - width() / pps)
     u0 = Math.max(lo, Math.min(hi, u0))
   }
@@ -175,14 +206,19 @@ export function createFilmstrip (container, {
   }
   // a frame's box, and the time in a scene at x
   function boxes (list) {
+    if (grid()) {
+      const c = cols(); const ch = cellH()
+      return list.map((s, i) => ({ i, x: GRID_PAD + (i % c) * cellW, w: cellW, y: RULER_H + 2 + Math.floor(i / c) * ch - rowTop, h: ch - 1, len: lenS(s) }))
+    }
     const e = edges(list)
-    return list.map((s, i) => ({ i, x: xOfU(e[i]), w: (e[i + 1] - e[i]) * pps, len: lenS(s) }))
+    return list.map((s, i) => ({ i, x: xOfU(e[i]), w: (e[i + 1] - e[i]) * pps, y: RULER_H, h: frameHeight, len: lenS(s) }))
   }
   const cueX = (b, at) => b.x + Math.min(1, at / b.len) * b.w
 
   // ---- drawing ----
-  function drawFrame (ctx, s, b, h) {
-    const top = RULER_H; const x = Math.round(b.x); const w = Math.max(1, Math.round(b.x + b.w) - x - 1)
+  function drawFrame (ctx, s, b) {
+    const top = b.y; const h = b.h; const laneH = grid() ? 0 : CUE_H
+    const x = Math.round(b.x); const w = Math.max(1, Math.round(b.x + b.w) - x - 1)
     const hue = hueOf(s.sketch)
     const picked = sel && sel.from !== undefined && b.i >= sel.from && b.i <= sel.to
     const moving = drag && drag.kind === 'move' && drag.moved && b.i >= drag.from && b.i <= drag.to
@@ -190,23 +226,38 @@ export function createFilmstrip (container, {
     ctx.beginPath(); ctx.rect(x, top, w, h); ctx.clip()
     ctx.fillStyle = `hsl(${hue}, 30%, 17%)`; ctx.fillRect(x, top, w, h)
     // the picture, or the sketch's first lines
-    const bodyTop = top + HEAD_H; const bodyH = h - HEAD_H - CUE_H
+    const bodyTop = top + HEAD_H; const bodyH = h - HEAD_H - laneH
     let pic = null
     if (picture) { try { pic = picture(s, b.i) } catch (e) { pic = null } }
-    let textX = x + 5
-    if (pic) {
-      const pw = pic.videoWidth || pic.naturalWidth || pic.width; const ph = pic.videoHeight || pic.naturalHeight || pic.height
-      if (pw > 0 && ph > 0) {
-        const dw = Math.min(w, Math.round(bodyH * pw / ph))     // as tall as the body; a narrow frame shows its middle
-        const sw = dw / (bodyH * pw / ph) * pw
-        try { ctx.drawImage(pic, (pw - sw) / 2, 0, sw, ph, x, bodyTop, dw, bodyH); textX = x + dw + 6 } catch (e) { /* not drawable yet */ }
+    const textX = x + 5
+    let textTop = bodyTop; let textH = bodyH; let lines = true; let over = false
+    const pw = pic ? pic.videoWidth || pic.naturalWidth || pic.width : 0; const ph = pic ? pic.videoHeight || pic.naturalHeight || pic.height : 0
+    if (pw > 0 && ph > 0 && show !== 'text') {
+      // the picture fills its box, cut at the sides or top and bottom where the shapes differ
+      const cover = (bx, by, bw, bh) => {
+        const k = Math.max(bw / pw, bh / ph); const sw = bw / k; const sh = bh / k
+        try { ctx.drawImage(pic, (pw - sw) / 2, (ph - sh) / 2, sw, sh, bx, by, bw, bh); return true } catch (e) { return false }   // not drawable yet
+      }
+      // a frame much wider than its picture (one long scene by time, a show of one scene) shows it whole at the left
+      // sized by the frame's own width, not by where its edges happen to round to on this redraw:
+      // a frame a pixel wider one moment and narrower the next made its picture shudder
+      const wS = Math.max(1, Math.round(b.w) - 1)
+      const wide = wS / bodyH > pw / ph * 1.6
+      const whole = (bh) => { const dh = Math.max(0, Math.min(bh, Math.round(wS * ph / pw))); const dw = Math.round(dh * pw / ph); return dh >= 24 && cover(x, bodyTop, dw, dh) ? dh : 0 }
+      if (show === 'stack') {
+        // over and under: the picture whole, the lines beneath it
+        const picH = whole(bodyH - (grid() ? 28 : 40))
+        if (picH) { textTop = bodyTop + picH; textH = bodyH - picH }
+      } else if (wide ? whole(bodyH) : cover(x, bodyTop, wS, bodyH)) {
+        if (show === 'picture') lines = false
+        else { over = true; ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(x, bodyTop, w, bodyH) }   // both: the lines over the picture, dimmed
       }
     }
     const jb = joinBox(s, b)
-    const under = jb && textX < jb.x + jb.w + 4 ? JOIN_H + 3 : 0     // the lines start under the box when it stands over them
-    if (x + w - textX > 24) {
-      ctx.font = C.code; ctx.textBaseline = 'top'; ctx.textAlign = 'left'; ctx.fillStyle = `hsl(${hue}, 35%, 72%)`
-      shownLines(s, Math.floor((bodyH - 2 - under) / 12)).forEach((ln, k) => ctx.fillText(clipText(ctx, ln, x + w - textX - 4), textX, bodyTop + 3 + under + k * 12))
+    const under = jb && textTop === bodyTop ? JOIN_H + 3 : 0     // the lines start under the box when it stands over them
+    if (lines && w - 5 > 24) {
+      ctx.font = C.code; ctx.textBaseline = 'top'; ctx.textAlign = 'left'; ctx.fillStyle = over ? '#eee' : `hsl(${hue}, 35%, 72%)`
+      shownLines(s, Math.floor((textH - 2 - under) / 12)).forEach((ln, k) => ctx.fillText(clipText(ctx, ln, x + w - textX - 4), textX, textTop + 3 + under + k * 12))
     }
     if (jb) {   // how it arrives: `name >` in a box, filled when something is set
       ctx.fillStyle = jb.on ? C.join : 'rgba(0,0,0,0.6)'; ctx.fillRect(jb.x, jb.y, jb.w, jb.h)
@@ -225,8 +276,8 @@ export function createFilmstrip (container, {
     if (room > 10) ctx.fillText(ctx.measureText(long).width <= room ? long : clipText(ctx, String(b.i), room), x + 4, top + 2)
     // its cues, along the foot
     const laneTop = top + h - CUE_H
-    ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(x, laneTop, w, CUE_H)
-    ;(s.cues || []).forEach((c, k) => {
+    if (laneH) { ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(x, laneTop, w, CUE_H) }
+    ;(laneH ? s.cues || [] : []).forEach((c, k) => {
       const cx = Math.round(cueX(b, cueS(c)))
       const on = sel && sel.cue && sel.cue[0] === b.i && sel.cue[1] === k
       const late = cueS(c) > b.len       // past the scene's end: kept, not played
@@ -244,6 +295,7 @@ export function createFilmstrip (container, {
   function drawRuler (ctx, w, list) {
     ctx.fillStyle = C.ruler; ctx.fillRect(0, 0, w, RULER_H)
     ctx.font = C.font; ctx.textBaseline = 'top'; ctx.textAlign = 'left'; ctx.fillStyle = C.dim
+    if (grid()) return     // no axis: the cells are numbered
     if (mode === 'time') {
       const step = NICE.find(s => s * pps >= 80) || NICE[NICE.length - 1]
       for (let i = Math.max(0, Math.floor(uOfX(0) / step)); i * step <= uOfX(w); i++) {
@@ -264,22 +316,30 @@ export function createFilmstrip (container, {
   }
 
   function draw (ctx, w, hAll) {
-    const list = shown(); const h = frameHeight
+    const list = shown(); const h = grid() ? cellH() : frameHeight
+    if (grid()) clampGrid()
     ctx.fillStyle = C.bg; ctx.fillRect(0, 0, w, hAll)
     const bs = boxes(list)
-    for (const b of bs) if (b.x + b.w >= 0 && b.x <= w) drawFrame(ctx, list[b.i], b, h)
+    for (const b of bs) if (b.x + b.w >= 0 && b.x <= w && b.y + b.h >= 0 && b.y <= hAll) drawFrame(ctx, list[b.i], b)
     if (!list.length) { ctx.fillStyle = C.dim; ctx.font = C.font; ctx.textBaseline = 'middle'; ctx.textAlign = 'left'; ctx.fillText(emptyText, 12, RULER_H + h / 2) }
     drawRuler(ctx, w, list)
     // where a dragged frame will go
     if (drag && drag.kind === 'move' && drag.moved) {
-      const e = edges(list); const x = Math.round(xOfU(e[drag.dest]))
       ctx.fillStyle = drag.dest >= drag.from && drag.dest <= drag.to + 1 ? C.dim : C.mark
-      ctx.fillRect(x - 2, 0, 3, hAll)
+      if (grid()) {
+        const b = bs[Math.min(drag.dest, bs.length - 1)]
+        if (b) ctx.fillRect(Math.round(drag.dest < bs.length ? b.x : b.x + b.w) - 2, b.y, 3, b.h)
+      } else {
+        const e = edges(list); const x = Math.round(xOfU(e[drag.dest]))
+        ctx.fillRect(x - 2, 0, 3, hAll)
+      }
     }
     if (drag && drag.kind === 'dur' && drag.moved) { const b = bs[drag.i]; ctx.fillStyle = C.mark; ctx.fillRect(Math.round(b.x + b.w) - 2, 0, 2, hAll) }
     if (playhead && bs[playhead.index]) {
       const b = bs[playhead.index]
-      ctx.fillStyle = C.playhead; ctx.fillRect(Math.round(cueX(b, playhead.at || 0)) - 0.5, 0, 2, hAll)
+      ctx.fillStyle = C.playhead
+      if (grid()) { if (b.y + b.h > RULER_H && b.y < hAll) ctx.fillRect(Math.round(cueX(b, playhead.at || 0)) - 0.5, Math.max(RULER_H, b.y), 2, b.h - Math.max(0, RULER_H - b.y)) }
+      else ctx.fillRect(Math.round(cueX(b, playhead.at || 0)) - 0.5, 0, 2, hAll)
     }
     // what is under the pointer (or being dragged), at the right of the ruler
     let note = ''
@@ -297,24 +357,33 @@ export function createFilmstrip (container, {
 
   // ---- what is under the pointer ----
   const pt = (e) => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top] }
-  function frameAt (x) {
+  function frameAt (x, y) {
     const bs = boxes(scenes)
-    for (const b of bs) if (x >= b.x && x < b.x + b.w) return b
+    for (const b of bs) if (x >= b.x && x < b.x + b.w && (!grid() || y === undefined || (y >= b.y && y < b.y + b.h))) return b
     return null
   }
   // the gap between frames nearest x: the number of the scene it stands before
-  function gapAt (x) {
+  function gapAt (x, y) {
+    if (grid()) {
+      // in the row the pointer is in: before the cell whose left side is nearest, or after the row's last
+      let best = drag ? drag.dest : 0; let d = Infinity
+      for (const b of boxes(scenes)) {
+        if (y < b.y || y >= b.y + b.h) continue
+        for (const [gx, gi] of [[b.x, b.i], [b.x + b.w, b.i + 1]]) { const k = Math.abs(gx - x); if (k < d) { d = k; best = gi } }
+      }
+      return best
+    }
     const e = edges(scenes); let best = 0; let d = Infinity
     e.forEach((u, i) => { const k = Math.abs(xOfU(u) - x); if (k < d) { d = k; best = i } })
     return best
   }
   function hit (x, y) {
-    const b = frameAt(x)
+    const b = frameAt(x, y)
     if (!b) return null
     const s = scenes[b.i]
     const jb = editable && onJoin ? joinBox(s, b) : null
     if (jb && x >= jb.x - 1 && x <= jb.x + jb.w + 1 && y >= jb.y - 1 && y <= jb.y + jb.h + 1) return { kind: 'join', i: b.i, b, box: jb }
-    if (editable && y >= RULER_H + HEAD_H) {
+    if (editable && !grid() && y >= RULER_H + HEAD_H) {
       let best = -1; let d = NEAR + 1
       ;(s.cues || []).forEach((c, k) => { const dx = Math.abs(cueX(b, cueS(c)) - x); if (dx < d && (y >= RULER_H + frameHeight - CUE_H || dx <= 2)) { d = dx; best = k } })
       if (best >= 0) return { kind: 'cue', i: b.i, k: best, b }
@@ -350,7 +419,10 @@ export function createFilmstrip (container, {
     e.preventDefault()
     fitted = false
     const [x] = pt(e)
-    if (e.ctrlKey || e.metaKey) setZoom(pps * Math.exp(-e.deltaY * 0.01), x)
+    if (grid()) {
+      if (e.ctrlKey || e.metaKey) api.zoom(Math.exp(-e.deltaY * 0.01))
+      else { rowTop += e.deltaY; clampGrid(); invalidate() }
+    } else if (e.ctrlKey || e.metaKey) setZoom(pps * Math.exp(-e.deltaY * 0.01), x)
     else { u0 += (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY) / pps; clampScroll(); invalidate() }
   }
   const onDown = (e) => {
@@ -364,25 +436,25 @@ export function createFilmstrip (container, {
     else if (h.kind === 'dur') drag = { kind: 'dur', i: h.i, x0: x, dur0: lenS(scenes[h.i]) / unitOf(scenes[h.i]).per, dur: lenS(scenes[h.i]) / unitOf(scenes[h.i]).per, moved: false }
     else {
       const inSel = sel && sel.from !== undefined && h.i >= sel.from && h.i <= sel.to && !e.shiftKey
-      drag = { kind: 'move', i: h.i, x0: x, from: inSel ? sel.from : h.i, to: inSel ? sel.to : h.i, dest: h.i, moved: false, shift: e.shiftKey }
+      drag = { kind: 'move', i: h.i, x0: x, y0: y, from: inSel ? sel.from : h.i, to: inSel ? sel.to : h.i, dest: h.i, moved: false, shift: e.shiftKey }
     }
   }
   const onMove = (e) => {
     const [x, y] = pt(e)
     if (drag) {
-      if (Math.abs(x - drag.x0) > 3) drag.moved = true
+      if (Math.abs(x - drag.x0) > 3 || (drag.y0 !== undefined && Math.abs(y - drag.y0) > 3)) drag.moved = true
       if (drag.kind === 'dur') { const sc = scenes[drag.i]; const u = unitOf(sc); drag.dur = Math.max(Math.max(0.1, u.step), stepped(drag.dur0 + (x - drag.x0) / pps / u.per, sc)) }
       else if (drag.kind === 'cue') {
         // the scene's own box as it stood when the drag began: the cue's time follows the pointer along it
         const b = boxes(scenes)[drag.i]
         const cue = scenes[drag.i].cues[drag.k]; const per = unitOf(cue).per
         drag.at = Math.max(0, Math.min(b.len / per, stepped((x - b.x) / b.w * b.len / per, cue)))
-      } else if (drag.kind === 'move' && editable) drag.dest = gapAt(x)
+      } else if (drag.kind === 'move' && editable) drag.dest = gapAt(x, y)
       else if (drag.kind === 'move') drag.moved = false
     } else {
       const h = hit(x, y)
       canvas.style.cursor = h ? CURSOR[h.kind] : ''
-      const b = frameAt(x)
+      const b = frameAt(x, y)
       hover = b ? { i: b.i, at: Math.max(0, (x - b.x) / b.w * b.len) } : null
     }
     invalidate()
@@ -425,9 +497,9 @@ export function createFilmstrip (container, {
     if ((e.key === 'Delete' || e.key === 'Backspace') && sel && editable) { done(); api.deleteSelection() }
     else if (e.key === 'Escape' && sel) { done(); setSel(null) }
     else if (cmd && !e.altKey && (e.key === 'a' || e.key === 'A')) { if (api.selectAll()) done() }
-    else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && scenes.length && !cmd) {
+    else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight' || (grid() && (e.key === 'ArrowUp' || e.key === 'ArrowDown'))) && scenes.length && !cmd) {
       done()
-      const step = e.key === 'ArrowLeft' ? -1 : 1
+      const step = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : e.key === 'ArrowUp' ? -cols() : cols()   // up and down: a row of the matrix
       const end = has ? (anchor === sel.from ? sel.to : sel.from) : (playhead ? playhead.index - step : step > 0 ? -1 : scenes.length)
       const next = Math.max(0, Math.min(scenes.length - 1, end + step))
       if (e.shiftKey && has) setSel({ from: Math.min(anchor, next), to: Math.max(anchor, next) })
@@ -462,17 +534,28 @@ export function createFilmstrip (container, {
     },
     get scenes () { return scenes },
     setMode (m) {
-      const next = m === 'scene' ? 'scene' : 'time'
+      const next = MODES.includes(m) ? m : 'time'
       if (next === mode) return
-      // stay on the scene that was in the middle (or the one playing)
-      const mid = playhead ? playhead.index : (frameAt(width() / 2) || { i: 0 }).i
-      mode = next; fitted = true; fit()
+      // stay on the scene that was in the middle (or the one playing, or the one selected)
+      const mid = playhead ? playhead.index : sel && sel.from !== undefined ? sel.from : (frameAt(width() / 2) || { i: 0 }).i
+      mode = next; fitted = true; rowTop = 0; fit()
       api.reveal(mid)
     },
     get mode () { return mode },
     /** Whether the row can be changed here (a host may show one row to edit and another only to look at and copy from). */
     setEditable (on) { editable = !!on; invalidate() },
     setDefaultDur (d) { if (d > 0 && d !== defaultDur) { defaultDur = d; clampScroll(); invalidate() } },
+    /**
+     * What a frame shows of its scene: 'text' (its lines), 'picture' (the host's picture filling
+     * the frame), 'both' (the lines over the picture, dimmed) or 'stack' (the picture above, the
+     * lines under it: give the frames more height for it, setFrameHeight). A scene the host has
+     * no picture for shows its lines whichever it is.
+     */
+    setShow (what) { if (SHOWS.includes(what) && what !== show) { show = what; clampScroll(); invalidate() } },
+    get show () { return show },
+    /** How tall a frame is (the ruler stands above it). */
+    setFrameHeight (h) { h = Math.max(48, Math.round(h)); if (h !== frameHeight) { frameHeight = h; invalidate() } },
+    get frameHeight () { return frameHeight },
     /** What `unit` answers has changed (the tempo moved): the row is laid out again. */
     retime () { if (fitted) fit(); else clampScroll(); invalidate() },
     /** Where the host's player is: scene `index`, `at` seconds into it. The view follows it into sight. */
@@ -485,6 +568,14 @@ export function createFilmstrip (container, {
     },
     /** Scroll so scene `index` can be seen (no move when it already can). */
     reveal (index) {
+      if (grid()) {
+        if (!scenes[index]) return
+        const top = Math.floor(index / cols()) * cellH()
+        if (top < rowTop) rowTop = top
+        else if (top + cellH() > rowTop + gridViewH()) rowTop = top + cellH() - gridViewH()
+        clampGrid(); invalidate()
+        return
+      }
       const b = boxes(scenes)[index]
       if (!b) return
       const w = width()
@@ -586,8 +677,11 @@ export function createFilmstrip (container, {
       return true
     },
     setZoom,
-    zoom: (f, anchorX) => { fitted = false; return setZoom(pps * f, anchorX) },
-    zoomFit () { fitted = true; fit(); invalidate() },
+    zoom: (f, anchorX) => {
+      if (grid()) { cellW = Math.max(56, Math.min(360, Math.round(cellW * f))); clampGrid(); invalidate(); return cellW }   // the matrix: bigger or smaller cells
+      fitted = false; return setZoom(pps * f, anchorX)
+    },
+    zoomFit () { if (grid()) cellW = Math.max(56, Math.min(360, gridCell)); fitted = true; fit(); invalidate() },
     get view () { return { pps, u0, mode } },
     invalidate,
     render: surface.render,

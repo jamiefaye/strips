@@ -3,11 +3,12 @@
 // Shared by the timeline and the film strip.
 //
 //   const s = createSurface(container, { height: () => px, draw (ctx, w, h, dpr) {}, widthChanged (w) {} })
+//   `onDraw(ms)`, when given, is told what each draw took.
 //   s.canvas, s.win, s.width(), s.invalidate() (draw on the next frame), s.render() (draw now), s.destroy()
 
 const SLACK = 512   // the canvas is allocated in steps of this many CSS px
 
-export function createSurface (container, { height, draw, widthChanged = null }) {
+export function createSurface (container, { height, draw, widthChanged = null, onDraw = null }) {
   const doc = container.ownerDocument
   const win = doc.defaultView || window
   let raf = 0; let dead = false
@@ -44,7 +45,11 @@ export function createSurface (container, { height, draw, widthChanged = null })
     if (w !== lastW) { lastW = w; if (widthChanged) widthChanged(w) }
     const ctx = canvas.getContext('2d')
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    if (!onDraw) { draw(ctx, w, h, dpr); return }
+    // a host that keeps count of where a frame goes is told what the draw took (ms on the main thread)
+    const t = win.performance.now()
     draw(ctx, w, h, dpr)
+    try { onDraw(win.performance.now() - t) } catch (e) { /* its count is its own */ }
   }
 
   // A resize is drawn at once, inside the observer's callback (which runs before that frame is
